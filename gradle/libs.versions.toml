@@ -1,0 +1,24 @@
+[versions]
+agp = "9.5.3"
+coreKtx = "1.19.1"
+activityKtx = "1.13.0"
+lifecycle = "2.11.1"
+recyclerview = "1.4.0"
+webkit = "1.18.0"
+okhttp = "5.5.1"
+coroutines = "1.11.0"
+# Google's libwebrtc, packaged by webrtc-sdk (org.webrtc API, MediaCodec hardware codecs)
+webrtc = "150.7871.09"
+
+[libraries]
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
+androidx-activity-ktx = { module = "androidx.activity:activity-ktx", version.ref = "activityKtx" }
+androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle" }
+androidx-recyclerview = { module = "androidx.recyclerview:recyclerview", version.ref = "recyclerview" }
+androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "webkit" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+webrtc = { module = "io.github.webrtc-sdk:android", version.ref = "webrtc" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
