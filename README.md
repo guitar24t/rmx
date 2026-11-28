@@ -14,8 +14,8 @@ Everything after that is native:
 - **Video:** libwebrtc with a hardware-first decoder factory. On SHIELD the stream decodes on
   `OMX.Nvidia.h264.decode`, and RMX advertises H.264 High and Main profiles. Stock libwebrtc
   offers only Constrained Baseline on Tegra.
-- **Rendering:** directly into a `SurfaceView`, with the TV switched to a 1080p 60 Hz output
-  mode for the duration of the stream.
+- **Rendering:** into a `SurfaceView` at the stream's resolution, scaled by the display hardware.
+  While streaming, the TV output switches to exactly 60 Hz at its current resolution.
 - **Input:** read straight from Android's gamepad events and sent on the stream's input channel,
   together with per-frame decode telemetry the console expects.
 - **Latency:** decoders are configured real-time (`KEY_LOW_LATENCY` where supported,
