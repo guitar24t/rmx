@@ -18,7 +18,12 @@ class StatsFormatter {
     fun format(report: RTCStatsReport): String {
         val all = report.statsMap
         val video = all.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "video" }
-            ?: return "waiting for video…"
+        if (video == null) {
+            val audio = all.values.firstOrNull { it.type == "inbound-rtp" && it.members["kind"] == "audio" }
+            val transport = all.values.firstOrNull { it.type == "transport" }
+            return "waiting for video… (audio packets ${audio?.num("packetsReceived")?.toLong() ?: 0}, " +
+                "transport bytes in ${transport?.num("bytesReceived")?.toLong() ?: 0})"
+        }
         val pair = all.values.firstOrNull {
             it.type == "candidate-pair" && it.members["state"] == "succeeded" && it.members["nominated"] == true
         }

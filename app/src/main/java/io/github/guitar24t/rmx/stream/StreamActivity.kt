@@ -70,6 +70,9 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     private var keepaliveJob: Job? = null
     private var channelsReady = false
     private var padPackets = 0L
+    private var idleWarned = false
+    private var firstFrameSeen = false
+    private var restartsLeft = 1
     private var ended = false
     private var menu: AlertDialog? = null
     private val consoleName by lazy { intent.getStringExtra(EXTRA_NAME) ?: "Xbox" }
@@ -158,6 +161,9 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             val offer = c.createOffer()
             val answer = exchangeOffer(s, offer)
             Log.i(TAG, "SDP answer: status=${answer.opt("status")} control=${answer.opt("control")} input=${answer.opt("input")} message=${answer.opt("message")}")
+            Log.i(TAG, "SDP answer media: " + answer.optString("sdp").lines()
+                .filter { it.startsWith("m=") || it.matches(Regex("a=(sendrecv|sendonly|recvonly|inactive)")) || it.startsWith("a=fmtp") && "profile-level-id" in it }
+                .joinToString(" | "))
             c.setAnswer(answer.getString("sdp"))
 
             val local = c.awaitLocalCandidates(2_500)
@@ -238,6 +244,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             PeerConnection.PeerConnectionState.CONNECTED -> status("Connected. Waiting for video…")
             PeerConnection.PeerConnectionState.DISCONNECTED -> status("Connection interrupted…")
             PeerConnection.PeerConnectionState.FAILED -> end("Lost the connection to $consoleName.")
+            PeerConnection.PeerConnectionState.CLOSED -> end("$consoleName closed the stream.")
             else -> Unit
         }
     }
@@ -247,6 +254,43 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         // Controllers that already sent input; others are announced on their first event.
         for (index in tracker.connectedIndices.distinct()) client?.announceGamepad(index, true)
         handler.post(inputTick)
+        startVideoWatchdog()
+    }
+
+    /**
+     * Some sessions (seen after the console woke from sleep) connect but never send video.
+     * Ask for a keyframe at 5 s; at 12 s restart the session once.
+     */
+    private fun startVideoWatchdog() {
+        lifecycleScope.launch {
+            delay(5_000)
+            if (firstFrameSeen || ended) return@launch
+            Log.w(TAG, "no video 5 s after setup; requesting keyframe")
+            status("Waiting for video from $consoleName…")
+            client?.requestKeyframe(ifr = true)
+            delay(7_000)
+            if (firstFrameSeen || ended) return@launch
+            if (restartsLeft-- > 0) {
+                Log.w(TAG, "still no video; restarting the session")
+                status("No video from $consoleName. Restarting the stream…")
+                restartSession()
+            } else {
+                end("$consoleName connected but didn't send any video.\nGo back and use Restart next to the console, then try again.")
+            }
+        }
+    }
+
+    private suspend fun restartSession() {
+        handler.removeCallbacks(inputTick)
+        keepaliveJob?.cancel()
+        channelsReady = false
+        client?.close()
+        client = null
+        val old = session
+        session = null
+        withContext(Dispatchers.IO) { runCatching { old?.stop() } }
+        delay(2_000)
+        runSession()
     }
 
     override fun onServerDisconnect(reason: String) = runOnUiThread {
@@ -256,8 +300,12 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     override fun onIdleWarning() {
         val s = session ?: return
         app.appScope.launch { runCatching { s.keepalive() } }
-        runOnUiThread { toastStatus("Still here: kept the stream alive.") }
+        // The console ends idle streams about 2 minutes after this warning unless it sees input.
+        runOnUiThread { status("$consoleName thinks you're idle.\nPress any controller button to keep streaming.") }
+        idleWarned = true
     }
+
+    override fun onChannelsClosed() = runOnUiThread { end("$consoleName closed the stream.") }
 
     override fun onRumble(rumble: Rumble) = runOnUiThread { rumble(rumble) }
 
@@ -283,6 +331,10 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
 
     private fun sendPads() {
         val c = client ?: return
+        if (idleWarned && tracker.connectedIndices.any { tracker.state(it).buttons != 0 }) {
+            idleWarned = false
+            statusView.visibility = View.GONE
+        }
         if (!channelsReady || menu != null) return
         val pads = tracker.connectedIndices.associateWith { tracker.state(it) }
         c.queueGamepads(pads)
@@ -361,15 +413,16 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         val statsLabel = if (statsView.visibility == View.VISIBLE) "Hide stats" else "Show stats"
         menu = AlertDialog.Builder(this)
             .setTitle(consoleName)
-            .setItems(arrayOf("Resume", statsLabel, "Request keyframe", "Disconnect")) { _, which ->
+            .setItems(arrayOf("Resume", statsLabel, "Request keyframe", "Restart console", "Disconnect")) { _, which ->
                 when (which) {
                     1 -> {
                         val show = statsView.visibility != View.VISIBLE
                         prefs.showStats = show
                         statsView.visibility = if (show) View.VISIBLE else View.GONE
                     }
-                    2 -> client?.requestKeyframe()
-                    3 -> finish()
+                    2 -> client?.requestKeyframe(ifr = true)
+                    3 -> confirmRestartConsole()
+                    4 -> finish()
                 }
             }
             .setOnDismissListener { menu = null }
@@ -377,6 +430,21 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     }
 
     private var statsTicks = 0
+
+    private fun confirmRestartConsole() {
+        AlertDialog.Builder(this)
+            .setTitle("Restart $consoleName?")
+            .setMessage("Ends this stream and fully restarts the console. Anything running on it will be closed.")
+            .setPositiveButton("Restart") { _, _ -> restartConsoleAndLeave() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun restartConsoleAndLeave() {
+        val id = intent.getStringExtra(EXTRA_SERVER_ID) ?: return finish()
+        startActivity(io.github.guitar24t.rmx.ui.MainActivity.restartIntent(this, id, consoleName))
+        finish()
+    }
 
     private val statsTick = object : Runnable {
         override fun run() {
@@ -395,7 +463,10 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
 
     private val rendererEvents = object : RendererCommon.RendererEvents {
         override fun onFirstFrameRendered() {
-            runOnUiThread { if (!ended) statusView.visibility = View.GONE }
+            runOnUiThread {
+                firstFrameSeen = true
+                if (!ended) statusView.visibility = View.GONE
+            }
             client?.stats { report ->
                 statsFormatter.format(report)
                 Log.i(TAG, "first frame; decoder = ${statsFormatter.lastDecoder}")
@@ -421,6 +492,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     private fun end(message: String) {
         if (ended) return
         ended = true
+        Log.i(TAG, "stream ended: $message")
         menu?.dismiss()
         status("$message\n\nPress Back to return.")
         teardown()

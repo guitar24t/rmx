@@ -39,6 +39,23 @@ class TokenStore(context: Context) {
         get() = prefs.getString("server", null)
         set(v) = prefs.edit { putString("server", v) }
 
+    /** Xbox Live token for http://xboxlive.com + its user hash: console control (restart). */
+    var xblToken: String?
+        get() = prefs.getString("xbl", null)
+        set(v) = prefs.edit { putString("xbl", v) }
+
+    var xblUserHash: String?
+        get() = prefs.getString("xbl_uhs", null)
+        set(v) = prefs.edit { putString("xbl_uhs", v) }
+
+    var xblExpiresAt: Long
+        get() = prefs.getLong("xbl_exp", 0)
+        set(v) = prefs.edit { putLong("xbl_exp", v) }
+
+    val hasXblToken: Boolean
+        get() = !xblToken.isNullOrEmpty() && !xblUserHash.isNullOrEmpty() &&
+            (xblExpiresAt == 0L || System.currentTimeMillis() < xblExpiresAt - 60_000)
+
     val hasGsToken: Boolean
         get() = !gsToken.isNullOrEmpty() && System.currentTimeMillis() < gsExpiresAt - 60_000
 

@@ -15,7 +15,9 @@ import io.github.guitar24t.rmx.stream.H264Profile
 import io.github.guitar24t.rmx.stream.StreamActivity
 import io.github.guitar24t.rmx.stream.StreamPrefs
 import io.github.guitar24t.rmx.xhome.StreamResolution
+import android.app.AlertDialog
 import io.github.guitar24t.rmx.xhome.Console
+import io.github.guitar24t.rmx.xhome.ConsoleControl
 import io.github.guitar24t.rmx.xhome.HttpException
 import io.github.guitar24t.rmx.xhome.Region
 import kotlinx.coroutines.launch
@@ -26,14 +28,76 @@ class MainActivity : ComponentActivity() {
     private lateinit var consoleList: LinearLayout
     private var silentAttempted = false
 
+    /** A restart waiting on a sign-in refresh (the console-control token wasn't captured yet). */
+    private var pendingRestart: Pair<String, String>? = null
+    private var lastConsoles: List<Console> = emptyList()
+
     private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
-        if (r.resultCode == RESULT_OK) refresh() else render("Not signed in.", emptyList())
+        val pending = pendingRestart
+        pendingRestart = null
+        when {
+            r.resultCode != RESULT_OK -> render("Not signed in.", emptyList())
+            pending != null -> restartConsole(pending.first, pending.second, retried = true)
+            else -> refresh()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == ACTION_RESTART) {
+            val id = intent.getStringExtra(EXTRA_SERVER_ID) ?: return
+            restartConsole(id, intent.getStringExtra(EXTRA_NAME) ?: "Xbox")
+            return
+        }
         refresh()
+    }
+
+    private fun confirmRestart(c: Console) {
+        AlertDialog.Builder(this)
+            .setTitle("Restart ${c.deviceName}?")
+            .setMessage("This fully restarts the console. Anything running on it, including suspended games, will be closed.")
+            .setPositiveButton("Restart") { _, _ -> restartConsole(c.serverId, c.deviceName) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    /** Power › Reboot through Xbox console control; refreshes sign-in once if the token is missing or rejected. */
+    private fun restartConsole(serverId: String, name: String, retried: Boolean = false) {
+        val tokens = app.tokens
+        if (!tokens.hasXblToken) {
+            if (retried) {
+                status.text = "Couldn't get permission to control $name. Try Sign in, then Restart again."
+                return
+            }
+            pendingRestart = serverId to name
+            status.text = "Getting permission to control $name…"
+            login.launch(LoginActivity.intent(this, silent = true))
+            return
+        }
+        status.text = "Restarting $name…"
+        lifecycleScope.launch {
+            try {
+                val cc = ConsoleControl(app.http, tokens.xblUserHash!!, tokens.xblToken!!)
+                val device = cc.resolve(serverId, name)
+                    ?: throw IllegalStateException("$name isn't in your account's console list")
+                Log.i(TAG, "restart: xHome $serverId → XCCS ${device.id} '${device.name}' (${device.powerState})")
+                cc.reboot(device.id)
+                status.text = "$name is restarting. Give it about a minute, then pick it again."
+                render(status.text.toString(), lastConsoles)
+            } catch (e: HttpException) {
+                Log.w(TAG, "restart failed", e)
+                if ((e.code == 401 || e.code == 403) && !retried) {
+                    tokens.xblToken = null
+                    restartConsole(serverId, name, retried = false)
+                } else {
+                    status.text = "Couldn't restart $name: ${e.message}"
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "restart failed", e)
+                status.text = "Couldn't restart $name: ${e.message}"
+            }
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -127,6 +191,7 @@ class MainActivity : ComponentActivity() {
                     val prefs = StreamPrefs(this@MainActivity)
                     if (intent.hasExtra("ll")) prefs.lowLatencyDecode = intent.getBooleanExtra("ll", true)
                     if (intent.hasExtra("gamemode")) prefs.gameMode = intent.getBooleanExtra("gamemode", true)
+                    intent.getStringExtra("res")?.let { r -> StreamResolution.entries.firstOrNull { it.name == r }?.let { prefs.resolution = it } }
                     startActivity(StreamActivity.intent(this@MainActivity, consoles[0].serverId, consoles[0].deviceName))
                 }
                 render(if (consoles.isEmpty()) "No consoles found. Enable Remote Play on your Xbox (Settings › Devices & connections › Remote features)." else "Pick a console:", consoles)
@@ -165,21 +230,33 @@ class MainActivity : ComponentActivity() {
     private fun render(message: String, consoles: List<Console>) {
         status.text = message
         consoleList.removeAllViews()
+        lastConsoles = consoles
         for (c in consoles) {
             val state = when {
                 c.isOn -> "On"
                 c.isStandby -> "Standby"
                 else -> c.powerState
             }
-            val b = tvButton("${c.deviceName}   ·   ${c.consoleType}   ·   $state") {
+            val line = row()
+            line.addWithMargin(tvButton("${c.deviceName}   ·   ${c.consoleType}   ·   $state") {
                 startActivity(StreamActivity.intent(this, c.serverId, c.deviceName))
-            }
-            consoleList.addWithMargin(b, bottom = dp(12))
+            }, end = dp(16))
+            line.addWithMargin(tvButton("Restart") { confirmRestart(c) })
+            consoleList.addWithMargin(line, bottom = dp(12))
         }
-        consoleList.getChildAt(0)?.requestFocus()
+        ((consoleList.getChildAt(0) as? LinearLayout)?.getChildAt(0))?.requestFocus()
     }
 
     companion object {
         private const val TAG = "RmxMain"
+        const val ACTION_RESTART = "io.github.guitar24t.rmx.RESTART_CONSOLE"
+        const val EXTRA_SERVER_ID = "serverId"
+        const val EXTRA_NAME = "name"
+
+        fun restartIntent(context: android.content.Context, serverId: String, name: String) =
+            Intent(context, MainActivity::class.java)
+                .setAction(ACTION_RESTART)
+                .putExtra(EXTRA_SERVER_ID, serverId)
+                .putExtra(EXTRA_NAME, name)
     }
 }

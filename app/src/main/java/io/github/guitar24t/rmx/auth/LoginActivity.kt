@@ -106,15 +106,31 @@ class LoginActivity : ComponentActivity() {
         val inner = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull() ?: return
         val o = runCatching { JSONObject(inner) }.getOrNull() ?: return
         if (o.has("error")) {
-            Log.w(TAG, "token extract error: ${o.optString("error")}")
+            // SecurityError is expected while the page is on login.live.com (no xbox.com storage there).
+            val err = o.optString("error")
+            if (!err.startsWith("SecurityError")) Log.w(TAG, "token extract error: $err")
             return
         }
         val token = o.optString("token").takeIf { it.isNotEmpty() } ?: return
-        val exp = o.optString("exp").takeIf { it.isNotEmpty() && it != "null" }
-            ?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: 0L
+        val exp = parseExp(o.optString("exp"))
         Log.i(TAG, "gssv token found (source=${o.optString("src")}, exp=$exp)")
+        o.optJSONObject("xbl")?.let { x ->
+            val t = x.optString("token")
+            val uhs = x.optString("uhs")
+            if (t.isNotEmpty() && uhs.isNotEmpty()) {
+                RmxApp.instance.tokens.apply {
+                    xblToken = t
+                    xblUserHash = uhs
+                    xblExpiresAt = parseExp(x.optString("exp"))
+                }
+                Log.i(TAG, "xboxlive.com token found (console control)")
+            }
+        }
         exchange(token, exp)
     }
+
+    private fun parseExp(v: String?): Long =
+        v?.takeIf { it.isNotEmpty() && it != "null" }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() } ?: 0L
 
     private fun exchange(gssv: String, exp: Long) {
         exchanging = true
@@ -172,17 +188,20 @@ class LoginActivity : ComponentActivity() {
             RmxApp.instance.tokens.clear()
         }
 
+        /**
+         * Returns {token, exp, src, xbl?} as a JSON string: the gssv token (Remote Play) and,
+         * when present, the http://xboxlive.com token with its user hash (console control).
+         */
         private val EXTRACT_JS = """
             (function () {
               try {
                 var now = Date.now();
+                var gssv = null, xbl = null;
                 var raw = localStorage.getItem('xboxcom_xbl_user_info');
                 if (raw) {
                   var info = JSON.parse(raw);
                   var t = info && info.tokens && info.tokens['http://gssv.xboxlive.com/'];
-                  if (t && t.token) {
-                    return JSON.stringify({ token: t.token, exp: t.expiration || t.NotAfter || null, src: 'xboxcom_xbl_user_info' });
-                  }
+                  if (t && t.token) gssv = { token: t.token, exp: t.expiration || t.NotAfter || null, src: 'xboxcom_xbl_user_info' };
                 }
                 for (var i = 0; i < localStorage.length; i++) {
                   var key = localStorage.key(i);
@@ -191,16 +210,19 @@ class LoginActivity : ComponentActivity() {
                   var tokens = (user && user.tokens) || [];
                   for (var j = 0; j < tokens.length; j++) {
                     var tk = tokens[j];
-                    if (!tk.relyingParty || tk.relyingParty.indexOf('gssv.xboxlive.com') < 0) continue;
                     var d = tk.tokenData || {};
-                    if (d.expiration && new Date(d.expiration).getTime() <= now) continue;
-                    if (d.token) return JSON.stringify({ token: d.token, exp: d.expiration || null, src: 'Auth.User' });
+                    if (!d.token || (d.expiration && new Date(d.expiration).getTime() <= now)) continue;
+                    var rp = tk.relyingParty || '';
+                    if (!gssv && rp.indexOf('gssv.xboxlive.com') >= 0) gssv = { token: d.token, exp: d.expiration || null, src: 'Auth.User' };
+                    if (!xbl && rp === 'http://xboxlive.com' && d.userHash) xbl = { token: d.token, uhs: d.userHash, exp: d.expiration || null };
                   }
                 }
+                if (!gssv) return null;
+                gssv.xbl = xbl;
+                return JSON.stringify(gssv);
               } catch (e) {
                 return JSON.stringify({ error: String(e) });
               }
-              return null;
             })();
         """.trimIndent()
     }

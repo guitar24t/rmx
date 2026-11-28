@@ -55,6 +55,8 @@ class StreamClient(
         fun onIdleWarning()
         fun onRumble(rumble: Rumble)
         fun onDialog(title: String, text: String, respond: (ok: Boolean) -> Unit)
+        /** The console closed the data channels (stream over) without a disconnect message. */
+        fun onChannelsClosed()
     }
 
     private val decoderFactory: ShieldVideoDecoderFactory
@@ -99,6 +101,7 @@ class StreamClient(
         override fun onBufferedAmountChange(previousAmount: Long) {}
         override fun onStateChange() {
             Log.i(TAG, "channel message → ${message.state()}")
+            if (message.state() == DataChannel.State.CLOSED && setupSent && !closed) listener.onChannelsClosed()
             if (message.state() == DataChannel.State.OPEN) {
                 sendText(
                     message,
@@ -258,7 +261,10 @@ class StreamClient(
         }
     }
 
+    @Volatile private var lastFrameAtMs = 0.0
+
     private fun onFrameMetadata(m: FrameMetadata) {
+        lastFrameAtMs = m.decodedMs
         synchronized(inputLock) {
             metadataQueue.addLast(m)
             while (metadataQueue.size > 30) metadataQueue.removeFirst()
@@ -267,8 +273,18 @@ class StreamClient(
     }
 
     private fun trySendInputLocked() {
-        if (!inputReady || metadataQueue.isEmpty()) return
+        if (!inputReady) return
         val pads = pendingPads
+        if (metadataQueue.isEmpty()) {
+            // No video (not started, or stalled): don't let input wait on frame reports forever,
+            // or the controller can't even bring a stuck console back.
+            if (pads != null && FrameTelemetryDecoder.nowMs() - lastFrameAtMs > 500) {
+                pendingPads = null
+                sendBinary(input, encoder.packet(emptyList(), pads))
+                packetsSent++
+            }
+            return
+        }
         if (pads == null && metadataQueue.size <= 5) return
         val frames = metadataQueue.toList()
         metadataQueue.clear()
@@ -277,8 +293,8 @@ class StreamClient(
         packetsSent++
     }
 
-    fun requestKeyframe() {
-        sendText(control, JSONObject().put("message", "videoKeyframeRequested").put("ifrRequested", false))
+    fun requestKeyframe(ifr: Boolean = false) {
+        sendText(control, JSONObject().put("message", "videoKeyframeRequested").put("ifrRequested", ifr))
     }
 
     // ---------------------------------------------------------------- channels
@@ -323,6 +339,7 @@ class StreamClient(
         when {
             target.endsWith("/serverInitiatedDisconnect") -> {
                 val reason = runCatching { JSONObject(content).optString("reason") }.getOrDefault("")
+                Log.i(TAG, "server disconnect: reason=$reason content=${content.take(300)}")
                 if (reason == "WarningForBeingIdle") {
                     // Better xCloud keeps Remote Play alive instead of letting the idle timer end it.
                     listener.onIdleWarning()
@@ -337,7 +354,10 @@ class StreamClient(
                     if (transaction) complete(id, JSONObject().put("Result", if (ok) 0 else 1).toString())
                 }
             }
-            else -> if (transaction) complete(id, "\"\"") // never leave the console waiting
+            else -> {
+                Log.i(TAG, "message $target: ${content.take(300)}")
+                if (transaction) complete(id, "\"\"") // never leave the console waiting
+            }
         }
     }
 
