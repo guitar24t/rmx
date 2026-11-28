@@ -11,7 +11,10 @@ import androidx.lifecycle.lifecycleScope
 import io.github.guitar24t.rmx.BuildConfig
 import io.github.guitar24t.rmx.RmxApp
 import io.github.guitar24t.rmx.auth.LoginActivity
+import io.github.guitar24t.rmx.stream.H264Profile
 import io.github.guitar24t.rmx.stream.StreamActivity
+import io.github.guitar24t.rmx.stream.StreamPrefs
+import io.github.guitar24t.rmx.xhome.StreamResolution
 import io.github.guitar24t.rmx.xhome.Console
 import io.github.guitar24t.rmx.xhome.HttpException
 import io.github.guitar24t.rmx.xhome.Region
@@ -25,6 +28,12 @@ class MainActivity : ComponentActivity() {
 
     private val login = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == RESULT_OK) refresh() else render("Not signed in.", emptyList())
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        refresh()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,7 +51,33 @@ class MainActivity : ComponentActivity() {
             LoginActivity.signOut(this)
             render("Signed out.", emptyList())
         })
-        root.addWithMargin(actions, bottom = dp(24))
+        root.addWithMargin(actions, bottom = dp(16))
+
+        val prefs = StreamPrefs(this)
+        val settings = row()
+        lateinit var resButton: android.widget.Button
+        lateinit var profileButton: android.widget.Button
+        lateinit var displayButton: android.widget.Button
+        lateinit var statsButton: android.widget.Button
+        fun labels() {
+            resButton.text = "Quality: ${prefs.resolution.label}"
+            profileButton.text = "H.264: ${prefs.profile.label}"
+            displayButton.text = "TV mode: ${if (prefs.matchDisplay) "60 Hz while streaming" else "unchanged"}"
+            statsButton.text = "Stats: ${if (prefs.showStats) "on" else "off"}"
+        }
+        resButton = tvButton("") {
+            val all = StreamResolution.entries
+            prefs.resolution = all[(all.indexOf(prefs.resolution) + 1) % all.size]; labels()
+        }
+        profileButton = tvButton("") {
+            val all = H264Profile.entries
+            prefs.profile = all[(all.indexOf(prefs.profile) + 1) % all.size]; labels()
+        }
+        displayButton = tvButton("") { prefs.matchDisplay = !prefs.matchDisplay; labels() }
+        statsButton = tvButton("") { prefs.showStats = !prefs.showStats; labels() }
+        labels()
+        for (b in listOf(resButton, profileButton, displayButton, statsButton)) settings.addWithMargin(b, end = dp(16))
+        root.addWithMargin(settings, bottom = dp(24))
 
         status = label("", 18f, muted = true)
         root.addWithMargin(status, bottom = dp(16))
@@ -73,6 +108,11 @@ class MainActivity : ComponentActivity() {
                 val regions = Region.listFromJson(tokens.regionsJson)
                 val (server, consoles) = app.api.consoles(tokens.gsToken!!, regions)
                 tokens.serverBaseUri = server
+                // Debug builds: `am start … --ez autostart true` streams the first console, for testing over adb.
+                if (BuildConfig.DEBUG && intent.getBooleanExtra("autostart", false) && consoles.isNotEmpty()) {
+                    intent.removeExtra("autostart")
+                    startActivity(StreamActivity.intent(this@MainActivity, consoles[0].serverId, consoles[0].deviceName))
+                }
                 render(if (consoles.isEmpty()) "No consoles found. Enable Remote Play on your Xbox (Settings › Devices & connections › Remote features)." else "Pick a console:", consoles)
             } catch (e: HttpException) {
                 if (e.code == 401 || e.code == 403) {

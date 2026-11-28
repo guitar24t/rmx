@@ -23,21 +23,22 @@ data class GamepadState(
     fun copyState() = copy()
 
     companion object {
-        const val A = 1 shl 0
-        const val B = 1 shl 1
-        const val X = 1 shl 2
-        const val Y = 1 shl 3
-        const val DPAD_UP = 1 shl 4
-        const val DPAD_DOWN = 1 shl 5
-        const val DPAD_LEFT = 1 shl 6
-        const val DPAD_RIGHT = 1 shl 7
-        const val LEFT_SHOULDER = 1 shl 8
-        const val RIGHT_SHOULDER = 1 shl 9
-        const val LEFT_THUMB = 1 shl 10
-        const val RIGHT_THUMB = 1 shl 11
-        const val VIEW = 1 shl 12
-        const val MENU = 1 shl 13
-        const val NEXUS = 1 shl 14
+        // Bit values are the xHome input protocol's button mask (Greenlight packet.ts).
+        const val NEXUS = 0x0002
+        const val MENU = 0x0004
+        const val VIEW = 0x0008
+        const val A = 0x0010
+        const val B = 0x0020
+        const val X = 0x0040
+        const val Y = 0x0080
+        const val DPAD_UP = 0x0100
+        const val DPAD_DOWN = 0x0200
+        const val DPAD_LEFT = 0x0400
+        const val DPAD_RIGHT = 0x0800
+        const val LEFT_SHOULDER = 0x1000
+        const val RIGHT_SHOULDER = 0x2000
+        const val LEFT_THUMB = 0x4000
+        const val RIGHT_THUMB = 0x8000
 
         fun buttonFor(keyCode: Int): Int = when (keyCode) {
             KeyEvent.KEYCODE_BUTTON_A -> A
@@ -58,11 +59,13 @@ data class GamepadState(
             else -> 0
         }
 
+        /**
+         * Real controllers have analog sticks (SOURCE_JOYSTICK). The SHIELD's virtual remote
+         * devices claim SOURCE_GAMEPAD for their d-pad, so that alone isn't enough.
+         */
         fun isGamepad(device: InputDevice?): Boolean {
-            if (device == null) return false
-            val s = device.sources
-            return (s and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD ||
-                (s and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            if (device == null || device.isVirtual) return false
+            return (device.sources and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
         }
     }
 }
@@ -71,19 +74,43 @@ data class GamepadState(
  * Tracks one [GamepadState] per physical controller, in connection order (index 0..3), from
  * Android key and joystick events.
  */
-class GamepadTracker(private val onChange: (index: Int, state: GamepadState) -> Unit) {
+class GamepadTracker(
+    private val onAttach: (index: Int, deviceId: Int) -> Unit,
+    private val onChange: (index: Int, state: GamepadState) -> Unit,
+) {
     private val slots = LinkedHashMap<Int, Int>() // deviceId -> gamepad index
     private val states = HashMap<Int, GamepadState>()
 
     val connectedIndices: Collection<Int> get() = slots.values
 
-    fun indexFor(deviceId: Int): Int = slots.getOrPut(deviceId) {
-        (0..3).firstOrNull { it !in slots.values } ?: 3
+    /** A controller gets a slot (and is announced to the console) the first time it sends input. */
+    fun indexFor(deviceId: Int): Int = slots[deviceId] ?: run {
+        val index = (0..3).firstOrNull { it !in slots.values } ?: 3
+        slots[deviceId] = index
+        onAttach(index, deviceId)
+        index
     }
 
     fun forget(deviceId: Int): Int? = slots.remove(deviceId)?.also { states.remove(it) }
 
     fun state(index: Int): GamepadState = states.getOrPut(index) { GamepadState() }
+
+    fun deviceFor(index: Int): Int? = slots.entries.firstOrNull { it.value == index }?.key
+
+    fun setButton(deviceId: Int, bit: Int, pressed: Boolean) {
+        val index = indexFor(deviceId)
+        val s = state(index)
+        s.buttons = if (pressed) s.buttons or bit else s.buttons and bit.inv()
+        onChange(index, s)
+    }
+
+    /** Neutral state for every pad, so nothing stays held while a menu is up. */
+    fun releaseAll() {
+        for (index in slots.values) {
+            states[index] = GamepadState()
+            onChange(index, states[index]!!)
+        }
+    }
 
     /** Returns true if the event was a gamepad button we consumed. */
     fun onKey(event: KeyEvent): Boolean {

@@ -1,0 +1,462 @@
+package io.github.guitar24t.rmx.stream
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.util.Log
+import io.github.guitar24t.rmx.RmxApp
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.webrtc.CandidatePairChangeEvent
+import org.webrtc.DataChannel
+import org.webrtc.EglBase
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RTCStatsReport
+import org.webrtc.RtpCapabilities
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SoftwareVideoEncoderFactory
+import org.webrtc.VideoSink
+import org.webrtc.VideoTrack
+import org.webrtc.audio.JavaAudioDeviceModule
+import java.nio.ByteBuffer
+import java.util.UUID
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+/**
+ * The native side of an xHome stream: one PeerConnection with the four channels the console
+ * expects (chat, control, input, message), audio sendrecv + video recvonly, hardware-first
+ * video decoding, and the message/control/input protocols.
+ *
+ * libwebrtc calls the observers on its signaling thread; [Listener] methods are invoked there
+ * too, so implementations must hop to the main thread for UI work.
+ */
+class StreamClient(
+    context: Context,
+    egl: EglBase,
+    private val videoSink: VideoSink,
+    private val prefs: StreamPrefs,
+    private val listener: Listener,
+) {
+    interface Listener {
+        fun onPeerState(state: PeerConnection.PeerConnectionState)
+        /** Handshake done and the client config sent: announce controllers and start input. */
+        fun onChannelsReady()
+        fun onServerDisconnect(reason: String)
+        fun onIdleWarning()
+        fun onRumble(rumble: Rumble)
+        fun onDialog(title: String, text: String, respond: (ok: Boolean) -> Unit)
+    }
+
+    private val decoderFactory: ShieldVideoDecoderFactory
+    private val audioModule: JavaAudioDeviceModule
+    private val factory: PeerConnectionFactory
+    private val pc: PeerConnection
+    private val chat: DataChannel
+    private val control: DataChannel
+    private val input: DataChannel
+    private val message: DataChannel
+    private val videoTrack: VideoTrack?
+    private val encoder = InputEncoder()
+    private val localCandidates = CopyOnWriteArrayList<IceCandidate>()
+    private val gatheringDone = CompletableDeferred<Unit>()
+
+    @Volatile private var handshakeAcked = false
+    @Volatile private var setupSent = false
+    @Volatile private var closed = false
+    @Volatile var inputReady = false
+        private set
+
+    val hardwareDecoder: String? get() = decoderFactory.hardwareAvcDecoder
+
+    private val inputObserver: DataChannel.Observer by lazy { object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            Log.i(TAG, "channel input → ${input.state()}")
+            maybeSendSetup()
+        }
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            val data = buffer.data
+            if (data.remaining() < 2) return
+            val type = data.duplicate().order(java.nio.ByteOrder.LITTLE_ENDIAN).getShort(data.position()).toInt() and 0xFFFF
+            when {
+                type and InputEncoder.VIBRATION != 0 -> Rumble.parse(data.slice())?.let(listener::onRumble)
+                type and InputEncoder.SERVER_METADATA != 0 -> Log.d(TAG, "server metadata (${data.remaining()} bytes)")
+            }
+        }
+    } }
+
+    private val messageObserver: DataChannel.Observer by lazy { object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            Log.i(TAG, "channel message → ${message.state()}")
+            if (message.state() == DataChannel.State.OPEN) {
+                sendText(
+                    message,
+                    JSONObject().put("type", "Handshake").put("version", "messageV1")
+                        .put("id", UUID.randomUUID().toString()).put("cv", "0"),
+                )
+            }
+        }
+        override fun onMessage(buffer: DataChannel.Buffer) = onMessageChannel(buffer.text())
+    } }
+
+    private val observer: PeerConnection.Observer by lazy { object : PeerConnection.Observer {
+        override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+            Log.i(TAG, "ICE → $state")
+        }
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {
+            Log.i(TAG, "gathering → $state")
+            if (state == PeerConnection.IceGatheringState.COMPLETE) gatheringDone.complete(Unit)
+        }
+        override fun onIceCandidate(candidate: IceCandidate) {
+            localCandidates += candidate
+        }
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+        override fun onAddStream(stream: MediaStream?) {}
+        override fun onRemoveStream(stream: MediaStream?) {}
+        override fun onDataChannel(dc: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onConnectionChange(newState: PeerConnection.PeerConnectionState) {
+            Log.i(TAG, "peer → $newState")
+            if (!closed) listener.onPeerState(newState)
+        }
+        override fun onSelectedCandidatePairChanged(event: CandidatePairChangeEvent) {
+            Log.i(TAG, "selected pair: ${event.local?.sdp} ⇄ ${event.remote?.sdp} (${event.reason})")
+        }
+    } }
+
+    init {
+        // Native library must be loaded before any org.webrtc factory is constructed.
+        RmxApp.instance.ensureWebRtc()
+        decoderFactory = ShieldVideoDecoderFactory(egl.eglBaseContext, ::onFrameMetadata)
+        audioModule = JavaAudioDeviceModule.builder(context)
+            .setUseHardwareAcousticEchoCanceler(false)
+            .setUseHardwareNoiseSuppressor(false)
+            .setUseStereoOutput(true)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            )
+            .createAudioDeviceModule()
+        factory = PeerConnectionFactory.builder()
+            .setAudioDeviceModule(audioModule)
+            .setVideoDecoderFactory(decoderFactory)
+            .setVideoEncoderFactory(SoftwareVideoEncoderFactory()) // we never send video
+            .createPeerConnectionFactory()
+
+        // No STUN/TURN: the console's own candidates (plus LAN/Teredo extras) are what connect.
+        val config = PeerConnection.RTCConfiguration(emptyList()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+            continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
+            audioJitterBufferFastAccelerate = true
+        }
+        pc = factory.createPeerConnection(config, observer) ?: error("PeerConnection creation failed")
+
+        // Same creation order as the web client.
+        chat = channel("chat", "chatV1")
+        control = channel("control", "controlV1")
+        input = channel("input", "1.0")
+        message = channel("message", "messageV1")
+        input.registerObserver(inputObserver)
+        message.registerObserver(messageObserver)
+        control.registerObserver(openObserver(control))
+        chat.registerObserver(openObserver(chat))
+
+        pc.addTransceiver(
+            MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.SEND_RECV),
+        )
+        val video = pc.addTransceiver(
+            MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+            RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY),
+        )
+        val order = videoCodecOrder()
+        Log.i(TAG, "video codec order: " + order.joinToString { "${it.name} ${it.parameters["profile-level-id"] ?: ""}".trim() })
+        video.setCodecPreferences(order)
+        videoTrack = video.receiver.track() as? VideoTrack
+        videoTrack?.addSink(videoSink)
+    }
+
+    // ---------------------------------------------------------------- SDP / ICE
+
+    suspend fun createOffer(): String {
+        val offer = suspendCancellableCoroutine { c ->
+            pc.createOffer(object : SdpAdapter() {
+                override fun onCreateSuccess(desc: SessionDescription) = c.resume(desc)
+                override fun onCreateFailure(error: String?) = c.resumeWithException(IllegalStateException("createOffer: $error"))
+            }, MediaConstraints())
+        }
+        // Ask for stereo Opus, as the web client does (first fmtp occurrence = Opus).
+        val sdp = offer.description.replaceFirst("useinbandfec=1", "useinbandfec=1; stereo=1")
+        setDescription(local = true, SessionDescription(SessionDescription.Type.OFFER, sdp))
+        return sdp
+    }
+
+    suspend fun setAnswer(sdp: String) =
+        setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+
+    private suspend fun setDescription(local: Boolean, desc: SessionDescription) =
+        suspendCancellableCoroutine { c ->
+            val obs = object : SdpAdapter() {
+                override fun onSetSuccess() = c.resume(Unit)
+                override fun onSetFailure(error: String?) =
+                    c.resumeWithException(IllegalStateException("set${if (local) "Local" else "Remote"}Description: $error"))
+            }
+            if (local) pc.setLocalDescription(obs, desc) else pc.setRemoteDescription(obs, desc)
+        }
+
+    suspend fun awaitLocalCandidates(timeoutMs: Long): List<IceCandidate> {
+        withTimeoutOrNull(timeoutMs) { gatheringDone.await() }
+        return localCandidates.toList()
+    }
+
+    fun addRemoteCandidates(candidates: List<IceCandidate>) {
+        for (c in candidates) {
+            if (!pc.addIceCandidate(c)) Log.w(TAG, "rejected remote candidate: ${c.sdp}")
+        }
+    }
+
+    fun stats(callback: (RTCStatsReport) -> Unit) {
+        if (!closed) pc.getStats { callback(it) }
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fun announceGamepad(index: Int, added: Boolean) {
+        sendText(control, JSONObject().put("message", "gamepadChanged").put("gamepadIndex", index).put("wasAdded", added))
+    }
+
+    // Input queue, same rules as xbox-xcloud-player's InputQueue: controller state only goes out
+    // together with frame metadata, and metadata alone goes out once more than 5 frames are queued.
+    private val inputLock = Any()
+    private val metadataQueue = ArrayDeque<FrameMetadata>()
+    private var pendingPads: Map<Int, GamepadState>? = null
+    var packetsSent = 0L
+        private set
+
+    /** Latest controller snapshot; sent with the next frame report (at most ~16 ms away). */
+    fun queueGamepads(pads: Map<Int, GamepadState>) {
+        if (pads.isEmpty()) return
+        synchronized(inputLock) {
+            pendingPads = pads.mapValues { it.value.copyState() }
+            trySendInputLocked()
+        }
+    }
+
+    private fun onFrameMetadata(m: FrameMetadata) {
+        synchronized(inputLock) {
+            metadataQueue.addLast(m)
+            while (metadataQueue.size > 30) metadataQueue.removeFirst()
+            trySendInputLocked()
+        }
+    }
+
+    private fun trySendInputLocked() {
+        if (!inputReady || metadataQueue.isEmpty()) return
+        val pads = pendingPads
+        if (pads == null && metadataQueue.size <= 5) return
+        val frames = metadataQueue.toList()
+        metadataQueue.clear()
+        pendingPads = null
+        sendBinary(input, encoder.packet(frames, pads ?: emptyMap()))
+        packetsSent++
+    }
+
+    fun requestKeyframe() {
+        sendText(control, JSONObject().put("message", "videoKeyframeRequested").put("ifrRequested", false))
+    }
+
+    // ---------------------------------------------------------------- channels
+
+    private fun channel(label: String, protocol: String): DataChannel =
+        pc.createDataChannel(label, DataChannel.Init().apply {
+            ordered = true
+            this.protocol = protocol
+        }) ?: error("couldn't create data channel $label")
+
+    private fun openObserver(dc: DataChannel) = object : DataChannel.Observer {
+        override fun onBufferedAmountChange(previousAmount: Long) {}
+        override fun onStateChange() {
+            Log.i(TAG, "channel ${dc.label()} → ${dc.state()}")
+            maybeSendSetup()
+        }
+        override fun onMessage(buffer: DataChannel.Buffer) {
+            Log.d(TAG, "${dc.label()} ← ${buffer.text().take(300)}")
+        }
+    }
+
+
+
+    private fun onMessageChannel(text: String) {
+        val o = runCatching { JSONObject(text) }.getOrNull() ?: return
+        val type = o.optString("type")
+        if (type == "HandshakeAck") {
+            Log.i(TAG, "message handshake acknowledged")
+            handshakeAcked = true
+            maybeSendSetup()
+            return
+        }
+        if (type != "TransactionStart" && type != "Message") {
+            Log.d(TAG, "message ← $type")
+            return
+        }
+        val target = o.optString("target")
+        val id = o.optString("id")
+        val content = o.optString("content")
+        val transaction = type == "TransactionStart"
+        Log.i(TAG, "message ← $type $target")
+        when {
+            target.endsWith("/serverInitiatedDisconnect") -> {
+                val reason = runCatching { JSONObject(content).optString("reason") }.getOrDefault("")
+                if (reason == "WarningForBeingIdle") {
+                    // Better xCloud keeps Remote Play alive instead of letting the idle timer end it.
+                    listener.onIdleWarning()
+                } else {
+                    if (transaction) complete(id, "\"\"")
+                    listener.onServerDisconnect(reason.ifEmpty { "unknown" })
+                }
+            }
+            target.endsWith("/ShowMessageDialog") -> {
+                val c = runCatching { JSONObject(content) }.getOrDefault(JSONObject())
+                listener.onDialog(c.optString("TitleText"), c.optString("ContentText")) { ok ->
+                    if (transaction) complete(id, JSONObject().put("Result", if (ok) 0 else 1).toString())
+                }
+            }
+            else -> if (transaction) complete(id, "\"\"") // never leave the console waiting
+        }
+    }
+
+    /** Runs once: needs the handshake ack and every channel open. */
+    @Synchronized
+    private fun maybeSendSetup() {
+        if (setupSent || !handshakeAcked) return
+        if (listOf(control, input, message).any { it.state() != DataChannel.State.OPEN }) return
+        setupSent = true
+
+        sendText(control, JSONObject().put("message", "authorizationRequest").put("accessKey", ACCESS_KEY))
+        announceGamepad(0, true)
+        announceGamepad(0, false)
+        sendBinary(input, encoder.clientMetadata())
+
+        sendMessage("/streaming/systemUi/configuration", JSONObject().put("version", org.json.JSONArray(listOf(0, 2, 0))).put("systemUis", org.json.JSONArray()))
+        sendMessage("/streaming/properties/clientappinstallidchanged", JSONObject().put("clientAppInstallId", installId()))
+        sendMessage("/streaming/characteristics/orientationchanged", JSONObject().put("orientation", 0))
+        sendMessage("/streaming/characteristics/touchinputenabledchanged", JSONObject().put("touchInputEnabled", false))
+        sendMessage("/streaming/characteristics/clientdevicecapabilities", JSONObject())
+        sendMessage(
+            "/streaming/characteristics/dimensionschanged",
+            JSONObject()
+                .put("horizontal", 1920).put("vertical", 1080)
+                .put("preferredWidth", 1920).put("preferredHeight", 1080)
+                .put("safeAreaLeft", 0).put("safeAreaTop", 0)
+                .put("safeAreaRight", 1920).put("safeAreaBottom", 1080)
+                .put("supportsCustomResolution", true),
+        )
+        inputReady = true
+        listener.onChannelsReady()
+    }
+
+    private fun sendMessage(target: String, content: JSONObject) {
+        sendText(
+            message,
+            JSONObject().put("type", "Message").put("content", content.toString())
+                .put("id", UUID.randomUUID().toString()).put("target", target).put("cv", ""),
+        )
+    }
+
+    private fun complete(id: String, content: String) {
+        sendText(message, JSONObject().put("type", "TransactionComplete").put("content", content).put("id", id).put("cv", ""))
+    }
+
+    /** JSON goes out as UTF-8 binary frames, exactly like the web client. */
+    private fun sendText(dc: DataChannel, json: JSONObject) = sendBinary(dc, json.toString().toByteArray(Charsets.UTF_8))
+
+    private fun sendBinary(dc: DataChannel, bytes: ByteArray) {
+        if (closed || dc.state() != DataChannel.State.OPEN) {
+            Log.w(TAG, "dropped ${bytes.size}B on ${dc.label()} (${if (closed) "closed" else dc.state()})")
+            return
+        }
+        val ok = dc.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+        if (!ok || sentCount++ < 12) {
+            Log.d(TAG, "→ ${dc.label()} ${bytes.size}B ok=$ok ${if (dc === input) bytes.joinToString("") { "%02x".format(it) }.take(96) else String(bytes, Charsets.UTF_8).take(160)}")
+        }
+    }
+    private var sentCount = 0
+
+    private fun DataChannel.Buffer.text(): String {
+        val b = data.duplicate()
+        val bytes = ByteArray(b.remaining())
+        b.get(bytes)
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    // ---------------------------------------------------------------- codecs
+
+    /** H.264 in the preferred profile order (all hardware-decoded), then FEC and VP9/VP8 as fallbacks. No RTX/RED, like the web client. */
+    private fun videoCodecOrder(): List<RtpCapabilities.CodecCapability> {
+        val codecs = factory.getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO).codecs
+        val prefixes = prefs.profile.prefixes
+        fun rank(c: RtpCapabilities.CodecCapability): Int {
+            val pli = c.parameters["profile-level-id"]?.lowercase() ?: return Int.MAX_VALUE
+            val i = prefixes.indexOfFirst { pli.startsWith(it) }
+            return if (i < 0) Int.MAX_VALUE else i
+        }
+        val h264 = codecs.filter { it.name.equals("H264", ignoreCase = true) && rank(it) != Int.MAX_VALUE }.sortedBy(::rank)
+        val fec = codecs.filter { it.name.equals("ulpfec", true) || it.name.startsWith("flexfec", true) }
+        val fallback = codecs.filter { it.name.equals("VP9", true) || it.name.equals("VP8", true) }
+        return h264 + fec + fallback
+    }
+
+    // ---------------------------------------------------------------- lifecycle
+
+    fun close() {
+        if (closed) return
+        closed = true
+        inputReady = false
+        runCatching { videoTrack?.removeSink(videoSink) }
+        runCatching { pc.close() }
+        for (dc in listOf(chat, control, input, message)) runCatching {
+            dc.unregisterObserver()
+            dc.dispose()
+        }
+        runCatching { pc.dispose() }
+        runCatching { factory.dispose() }
+        runCatching { audioModule.release() }
+    }
+
+
+    private open class SdpAdapter : SdpObserver {
+        override fun onCreateSuccess(desc: SessionDescription) {}
+        override fun onSetSuccess() {}
+        override fun onCreateFailure(error: String?) {}
+        override fun onSetFailure(error: String?) {}
+    }
+
+    private fun installId(): String {
+        val p = RmxApp.instance.getSharedPreferences("stream", Context.MODE_PRIVATE)
+        return p.getString("install_id", null) ?: UUID.randomUUID().toString().also {
+            p.edit().putString("install_id", it).apply()
+        }
+    }
+
+    companion object {
+        private const val TAG = "RmxStream"
+        /** Fixed key the web client sends in authorizationRequest. */
+        private const val ACCESS_KEY = "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"
+    }
+}

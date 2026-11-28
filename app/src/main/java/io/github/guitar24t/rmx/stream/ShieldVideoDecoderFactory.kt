@@ -19,7 +19,10 @@ import org.webrtc.VideoDecoderFactory
  *
  * Software decoders are kept only as a fallback for non-H.264 codecs.
  */
-class ShieldVideoDecoderFactory(sharedContext: EglBase.Context?) : VideoDecoderFactory {
+class ShieldVideoDecoderFactory(
+    sharedContext: EglBase.Context?,
+    private val onFrame: ((FrameMetadata) -> Unit)? = null,
+) : VideoDecoderFactory {
     private val hardware = HardwareVideoDecoderFactory(sharedContext)
     private val software = SoftwareVideoDecoderFactory()
 
@@ -38,8 +41,11 @@ class ShieldVideoDecoderFactory(sharedContext: EglBase.Context?) : VideoDecoderF
         return out.values.toTypedArray()
     }
 
-    override fun createDecoder(info: VideoCodecInfo): VideoDecoder? =
-        hardware.createDecoder(info) ?: if (info.name != "H264") software.createDecoder(info) else null
+    override fun createDecoder(info: VideoCodecInfo): VideoDecoder? {
+        val hw = hardware.createDecoder(info)
+        if (hw != null) return onFrame?.let { FrameTelemetryDecoder(hw, it) } ?: hw
+        return if (info.name != "H264") software.createDecoder(info) else null
+    }
 
     companion object {
         /** High, Constrained High, Main, Constrained Baseline: best first. */

@@ -7,9 +7,10 @@ import android.view.Display
 import kotlin.math.abs
 
 /**
- * Picks the TV output mode for streaming. The stream is at most 1080p60, so the best mode keeps
- * the current resolution if it's 1080p or below, otherwise drops to 1080p, at the refresh rate
- * closest to 60 Hz. Requested per-window, so the TV goes back to normal when the stream ends.
+ * Picks the TV output mode for streaming: the current resolution at the refresh rate closest to
+ * 60 Hz (exactly 60.000 beats 59.94 for a 60 fps stream). The resolution is left alone: Remote
+ * Play can send 1440p, and the display hardware scales it better than a 1080p round trip.
+ * Requested per-window, so the TV goes back to normal when the stream ends.
  */
 object DisplayModes {
     private fun display(context: Context): Display =
@@ -27,11 +28,12 @@ object DisplayModes {
     }
 
     fun bestStreamMode(context: Context): Display.Mode? {
-        val modes = display(context).supportedModes
-        val p1080 = modes.filter { it.physicalWidth == 1920 && it.physicalHeight == 1080 }
-        val pool = p1080.ifEmpty { modes.toList() }
-        // Exactly 60.00 beats 59.94 for a 60 fps stream; both beat everything else.
-        return pool.minWithOrNull(compareBy({ abs(it.refreshRate - 60f) }, { -it.physicalWidth }))
+        val d = display(context)
+        val current = d.mode
+        val sameRes = d.supportedModes.filter {
+            it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
+        }
+        return sameRes.minByOrNull { abs(it.refreshRate - 60f) }
     }
 
     fun apply(activity: Activity, mode: Display.Mode?) {

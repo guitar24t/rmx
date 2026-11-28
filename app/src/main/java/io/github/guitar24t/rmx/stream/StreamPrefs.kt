@@ -1,0 +1,36 @@
+package io.github.guitar24t.rmx.stream
+
+import android.content.Context
+import androidx.core.content.edit
+import io.github.guitar24t.rmx.xhome.StreamResolution
+
+enum class H264Profile(val label: String, val prefixes: List<String>) {
+    HIGH("High", listOf("64", "640c", "4d", "42e", "420")),
+    MAIN("Main", listOf("4d", "42e", "420")),
+    BASELINE("Baseline", listOf("42e", "420")),
+}
+
+class StreamPrefs(context: Context) {
+    private val p = context.getSharedPreferences("stream", Context.MODE_PRIVATE)
+
+    var resolution: StreamResolution
+        get() = runCatching { StreamResolution.valueOf(p.getString("res", null)!!) }.getOrDefault(StreamResolution.P1080)
+        set(v) = p.edit { putString("res", v.name) }
+
+    var profile: H264Profile
+        get() = runCatching { H264Profile.valueOf(p.getString("profile", null)!!) }.getOrDefault(H264Profile.HIGH)
+        set(v) = p.edit { putString("profile", v.name) }
+
+    /** Switch the TV to exactly 60 Hz (same resolution) while streaming. */
+    var matchDisplay: Boolean
+        get() = p.getBoolean("match_display", true)
+        set(v) = p.edit { putBoolean("match_display", v) }
+
+    var showStats: Boolean
+        get() = p.getBoolean("stats", false)
+        set(v) = p.edit { putBoolean("stats", v) }
+
+    var preferIpv6: Boolean
+        get() = p.getBoolean("ipv6", false)
+        set(v) = p.edit { putBoolean("ipv6", v) }
+}
