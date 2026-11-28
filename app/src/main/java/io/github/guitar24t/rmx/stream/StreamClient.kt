@@ -140,7 +140,7 @@ class StreamClient(
     init {
         // Native library must be loaded before any org.webrtc factory is constructed.
         RmxApp.instance.ensureWebRtc()
-        decoderFactory = ShieldVideoDecoderFactory(egl.eglBaseContext, ::onFrameMetadata)
+        decoderFactory = ShieldVideoDecoderFactory(egl.eglBaseContext, ::onFrameMetadata, prefs.lowLatencyDecode)
         audioModule = JavaAudioDeviceModule.builder(context)
             .setUseHardwareAcousticEchoCanceler(false)
             .setUseHardwareNoiseSuppressor(false)

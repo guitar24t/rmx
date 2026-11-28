@@ -16,7 +16,25 @@ Everything after that is native:
   offers only Constrained Baseline on Tegra.
 - **Rendering:** directly into a `SurfaceView`, with the TV switched to a 1080p 60 Hz output
   mode for the duration of the stream.
-- **Input:** read straight from Android's gamepad events and sent on the stream's input channel.
+- **Input:** read straight from Android's gamepad events and sent on the stream's input channel,
+  together with per-frame decode telemetry the console expects.
+- **Latency:** decoders are configured real-time (`KEY_LOW_LATENCY` where supported,
+  `KEY_PRIORITY` 0), and the stream window asks the TV for game mode (HDMI ALLM) where the
+  output supports it.
+
+Measured on a SHIELD TV (2019) over Ethernet: Remote Play sends 2560×1440 at 60 fps in H.264
+Main profile at about 26 Mb/s. Decode takes about 1.5 ms, the jitter buffer is about 5 ms, and
+network round trip is 1–4 ms.
+
+The SHIELD doesn't report HDMI ALLM support, so set the TV's picture mode to Game yourself.
+That's usually the biggest latency saving left.
+
+## Controls
+
+- **Back on the remote:** stream menu (stats, keyframe, disconnect).
+- **Hold Back on a controller, or press LB+RB+View+Menu together:** the same menu.
+- On SHIELD, disable `com.nvidia.shieldtech.hooks` so the View and Xbox buttons reach apps
+  unmapped: `adb shell pm disable-user --user 0 com.nvidia.shieldtech.hooks`, then reboot.
 
 ## Layout
 
@@ -34,6 +52,14 @@ export JAVA_HOME="/Applications/Android Studio.app/Contents/jbr/Contents/Home"
 ./gradlew :app:assembleDebug
 adb connect <shield-ip>:5555
 adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+Debug builds can start a stream over adb (first console in the list). `ll` and `gamemode`
+override the latency settings, for A/B tests:
+
+```sh
+adb shell am start -n io.github.guitar24t.rmx/.ui.MainActivity --ez autostart true --ez ll true --ez gamemode true
+adb logcat -s RmxStreamUi RmxDecoder   # a stats line every 10 s
 ```
 
 Diagnostics without the UI:

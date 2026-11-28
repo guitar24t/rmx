@@ -59,11 +59,13 @@ class MainActivity : ComponentActivity() {
         lateinit var profileButton: android.widget.Button
         lateinit var displayButton: android.widget.Button
         lateinit var statsButton: android.widget.Button
+        lateinit var latencyButton: android.widget.Button
         fun labels() {
             resButton.text = "Quality: ${prefs.resolution.label}"
             profileButton.text = "H.264: ${prefs.profile.label}"
             displayButton.text = "TV mode: ${if (prefs.matchDisplay) "60 Hz while streaming" else "unchanged"}"
             statsButton.text = "Stats: ${if (prefs.showStats) "on" else "off"}"
+            latencyButton.text = "Latency: ${listOfNotNull("LL decode".takeIf { prefs.lowLatencyDecode }, "TV game mode".takeIf { prefs.gameMode }).ifEmpty { listOf("standard") }.joinToString(" + ")}"
         }
         resButton = tvButton("") {
             val all = StreamResolution.entries
@@ -75,8 +77,19 @@ class MainActivity : ComponentActivity() {
         }
         displayButton = tvButton("") { prefs.matchDisplay = !prefs.matchDisplay; labels() }
         statsButton = tvButton("") { prefs.showStats = !prefs.showStats; labels() }
+        latencyButton = tvButton("") {
+            // Cycle: both on → decode only → game mode only → both off.
+            val (ll, gm) = prefs.lowLatencyDecode to prefs.gameMode
+            when {
+                ll && gm -> { prefs.gameMode = false }
+                ll -> { prefs.lowLatencyDecode = false; prefs.gameMode = true }
+                gm -> { prefs.gameMode = false }
+                else -> { prefs.lowLatencyDecode = true; prefs.gameMode = true }
+            }
+            labels()
+        }
         labels()
-        for (b in listOf(resButton, profileButton, displayButton, statsButton)) settings.addWithMargin(b, end = dp(16))
+        for (b in listOf(resButton, profileButton, displayButton, latencyButton, statsButton)) settings.addWithMargin(b, end = dp(16))
         root.addWithMargin(settings, bottom = dp(24))
 
         status = label("", 18f, muted = true)
@@ -111,6 +124,9 @@ class MainActivity : ComponentActivity() {
                 // Debug builds: `am start … --ez autostart true` streams the first console, for testing over adb.
                 if (BuildConfig.DEBUG && intent.getBooleanExtra("autostart", false) && consoles.isNotEmpty()) {
                     intent.removeExtra("autostart")
+                    val prefs = StreamPrefs(this@MainActivity)
+                    if (intent.hasExtra("ll")) prefs.lowLatencyDecode = intent.getBooleanExtra("ll", true)
+                    if (intent.hasExtra("gamemode")) prefs.gameMode = intent.getBooleanExtra("gamemode", true)
                     startActivity(StreamActivity.intent(this@MainActivity, consoles[0].serverId, consoles[0].deviceName))
                 }
                 render(if (consoles.isEmpty()) "No consoles found. Enable Remote Play on your Xbox (Settings › Devices & connections › Remote features)." else "Pick a console:", consoles)

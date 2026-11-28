@@ -83,6 +83,11 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             hide(WindowInsetsCompat.Type.systemBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
+        if (prefs.gameMode && Build.VERSION.SDK_INT >= 30) {
+            // HDMI Auto Low Latency Mode / game content type: the TV drops its picture processing.
+            window.setPreferMinimalPostProcessing(true)
+            Log.i(TAG, "minimal post-processing requested; display supports it: ${display?.isMinimalPostProcessingSupported}")
+        }
         if (prefs.matchDisplay) {
             val mode = DisplayModes.bestStreamMode(this)
             Log.i(TAG, "display mode → ${mode?.physicalWidth}x${mode?.physicalHeight}@${mode?.refreshRate}")
@@ -371,12 +376,17 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             .show()
     }
 
+    private var statsTicks = 0
+
     private val statsTick = object : Runnable {
         override fun run() {
-            if (statsView.visibility == View.VISIBLE) {
+            val visible = statsView.visibility == View.VISIBLE
+            val logNow = ++statsTicks % 10 == 0 // a stats line in logcat every 10 s, overlay or not
+            if (visible || logNow) {
                 client?.stats { report ->
                     val text = statsFormatter.format(report)
-                    runOnUiThread { statsView.text = text }
+                    if (logNow) Log.i(TAG, "stats: " + text.replace('\n', '|'))
+                    if (visible) runOnUiThread { statsView.text = text }
                 }
             }
             handler.postDelayed(this, 1_000)

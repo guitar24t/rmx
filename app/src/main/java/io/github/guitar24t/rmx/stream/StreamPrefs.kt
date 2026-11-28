@@ -26,6 +26,16 @@ class StreamPrefs(context: Context) {
         get() = p.getBoolean("match_display", true)
         set(v) = p.edit { putBoolean("match_display", v) }
 
+    /** MediaCodec KEY_LOW_LATENCY on decoders that support it. */
+    var lowLatencyDecode: Boolean
+        get() = p.getBoolean("ll_decode", true)
+        set(v) = p.edit { putBoolean("ll_decode", v) }
+
+    /** Ask the TV for game mode (HDMI ALLM) while streaming. */
+    var gameMode: Boolean
+        get() = p.getBoolean("game_mode", true)
+        set(v) = p.edit { putBoolean("game_mode", v) }
+
     var showStats: Boolean
         get() = p.getBoolean("stats", false)
         set(v) = p.edit { putBoolean("stats", v) }

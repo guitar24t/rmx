@@ -3,6 +3,7 @@ package io.github.guitar24t.rmx.stream
 import io.github.guitar24t.rmx.util.Codecs
 import org.webrtc.EglBase
 import org.webrtc.HardwareVideoDecoderFactory
+import org.webrtc.RmxLowLatencyDecoder
 import org.webrtc.SoftwareVideoDecoderFactory
 import org.webrtc.VideoCodecInfo
 import org.webrtc.VideoDecoder
@@ -17,11 +18,13 @@ import org.webrtc.VideoDecoderFactory
  * hardware AVC decoder exists. libwebrtc's MediaCodec decoder picks the component by MIME type,
  * not profile, so every H.264 variant still lands on the same hardware decoder.
  *
+ * Hardware decoders are built by [RmxLowLatencyDecoder] (real-time MediaCodec configuration).
  * Software decoders are kept only as a fallback for non-H.264 codecs.
  */
 class ShieldVideoDecoderFactory(
-    sharedContext: EglBase.Context?,
+    private val sharedContext: EglBase.Context?,
     private val onFrame: ((FrameMetadata) -> Unit)? = null,
+    private val lowLatency: Boolean = true,
 ) : VideoDecoderFactory {
     private val hardware = HardwareVideoDecoderFactory(sharedContext)
     private val software = SoftwareVideoDecoderFactory()
@@ -42,7 +45,7 @@ class ShieldVideoDecoderFactory(
     }
 
     override fun createDecoder(info: VideoCodecInfo): VideoDecoder? {
-        val hw = hardware.createDecoder(info)
+        val hw = RmxLowLatencyDecoder.create(info, sharedContext, lowLatency) ?: hardware.createDecoder(info)
         if (hw != null) return onFrame?.let { FrameTelemetryDecoder(hw, it) } ?: hw
         return if (info.name != "H264") software.createDecoder(info) else null
     }

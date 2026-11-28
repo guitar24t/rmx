@@ -37,7 +37,9 @@ class StatsFormatter {
         lastTimestampUs = ts; lastBytes = bytes; lastDecodeTime = decodeTime
         lastFramesDecoded = framesDecoded; lastJbDelay = jbDelay; lastJbCount = jbCount
 
-        val decoder = video.members["decoderImplementation"] as? String
+        val decoder = (video.members["decoderImplementation"] as? String)?.let { impl ->
+            org.webrtc.RmxLowLatencyDecoder.lastConfig.takeIf { it.startsWith(impl) } ?: impl
+        }
         lastDecoder = decoder
         val fmtp = codec?.members?.get("sdpFmtpLine") as? String ?: ""
         val profile = Regex("profile-level-id=([0-9a-fA-F]{6})").find(fmtp)?.groupValues?.get(1)?.let(::profileName) ?: ""
