@@ -129,8 +129,8 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             window.setPreferMinimalPostProcessing(true)
             Log.i(TAG, "minimal post-processing requested; display supports it: ${display?.isMinimalPostProcessingSupported}")
         }
-        if (prefs.matchDisplay) {
-            val mode = DisplayModes.bestStreamMode(this)
+        if (prefs.tvMode != TvMode.UNCHANGED) {
+            val mode = DisplayModes.bestStreamMode(this, prefs.tvMode)
             Log.i(TAG, "display mode → ${mode?.physicalWidth}x${mode?.physicalHeight}@${mode?.refreshRate}")
             DisplayModes.apply(this, mode)
         }

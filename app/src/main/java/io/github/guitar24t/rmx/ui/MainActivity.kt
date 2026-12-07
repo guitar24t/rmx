@@ -15,6 +15,7 @@ import io.github.guitar24t.rmx.stream.BufferMode
 import io.github.guitar24t.rmx.stream.H264Profile
 import io.github.guitar24t.rmx.stream.StreamActivity
 import io.github.guitar24t.rmx.stream.StreamPrefs
+import io.github.guitar24t.rmx.stream.TvMode
 import io.github.guitar24t.rmx.stream.VideoPath
 import io.github.guitar24t.rmx.xhome.StreamResolution
 import android.app.AlertDialog
@@ -131,7 +132,7 @@ class MainActivity : ComponentActivity() {
         fun labels() {
             resButton.text = "Quality: ${prefs.resolution.label}"
             profileButton.text = "H.264: ${prefs.profile.label}"
-            displayButton.text = "TV mode: ${if (prefs.matchDisplay) "60 Hz while streaming" else "unchanged"}"
+            displayButton.text = "TV mode: ${prefs.tvMode.label}"
             statsButton.text = "Stats: ${if (prefs.showStats) "on" else "off"}"
             pathButton.text = "Video: ${prefs.videoPath.label}"
             bufferButton.text = "Buffer: ${if (prefs.videoPath == VideoPath.DIRECT) prefs.bufferMode.label else "n/a (direct only)"}"
@@ -145,7 +146,10 @@ class MainActivity : ComponentActivity() {
             val all = H264Profile.entries
             prefs.profile = all[(all.indexOf(prefs.profile) + 1) % all.size]; labels()
         }
-        displayButton = tvButton("") { prefs.matchDisplay = !prefs.matchDisplay; labels() }
+        displayButton = tvButton("") {
+            val all = TvMode.entries
+            prefs.tvMode = all[(all.indexOf(prefs.tvMode) + 1) % all.size]; labels()
+        }
         statsButton = tvButton("") { prefs.showStats = !prefs.showStats; labels() }
         latencyButton = tvButton("") {
             // Cycle: both on → decode only → game mode only → both off.
@@ -211,6 +215,7 @@ class MainActivity : ComponentActivity() {
                     intent.getStringExtra("res")?.let { r -> StreamResolution.entries.firstOrNull { it.name == r }?.let { prefs.resolution = it } }
                     intent.getStringExtra("path")?.let { v -> VideoPath.entries.firstOrNull { it.name == v }?.let { prefs.videoPath = it } }
                     intent.getStringExtra("buffer")?.let { v -> BufferMode.entries.firstOrNull { it.name == v }?.let { prefs.bufferMode = it } }
+                    intent.getStringExtra("tvmode")?.let { v -> TvMode.entries.firstOrNull { it.name == v }?.let { prefs.tvMode = it } }
                     startActivity(StreamActivity.intent(this@MainActivity, consoles[0].serverId, consoles[0].deviceName))
                 }
                 render(if (consoles.isEmpty()) "No consoles found. Enable Remote Play on your Xbox (Settings › Devices & connections › Remote features)." else "Pick a console:", consoles)

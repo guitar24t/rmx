@@ -18,6 +18,19 @@ enum class VideoPath(val label: String) {
     WEBRTC("WebRTC renderer"),
 }
 
+/** TV output while streaming (see DisplayModes). */
+enum class TvMode(val label: String) {
+    UNCHANGED("unchanged"),
+    /** Current resolution at the refresh rate closest to 60 Hz. */
+    NATIVE_60("60 Hz while streaming"),
+    /**
+     * 1080p at ~60 Hz. The SHIELD's UI already runs at 1080p, so the stream is scaled down, never
+     * up, and NVIDIA's AI upscaler (which on this SHIELD handles video up to 63 fps and cost a
+     * full display refresh) has nothing to do. The TV scales 1080p to its panel.
+     */
+    P1080_60("1080p 60 Hz while streaming (skips SHIELD upscaling)"),
+}
+
 /** Frame hold before display, direct path only (see PlayoutBuffer). */
 enum class BufferMode(val label: String) {
     AUTO("auto"),
@@ -35,10 +48,14 @@ class StreamPrefs(context: Context) {
         get() = runCatching { H264Profile.valueOf(p.getString("profile", null)!!) }.getOrDefault(H264Profile.HIGH)
         set(v) = p.edit { putString("profile", v.name) }
 
-    /** Switch the TV to exactly 60 Hz (same resolution) while streaming. */
-    var matchDisplay: Boolean
-        get() = p.getBoolean("match_display", true)
-        set(v) = p.edit { putBoolean("match_display", v) }
+    /**
+     * Default 1080p (measured: median release→screen 26.8 ms vs 35.8 ms at 4K with AI upscaling
+     * on). Older builds stored only "60 Hz while streaming" on/off; "off" still means UNCHANGED.
+     */
+    var tvMode: TvMode
+        get() = p.getString("tv_mode", null)?.let { runCatching { TvMode.valueOf(it) }.getOrNull() }
+            ?: if (p.contains("match_display") && !p.getBoolean("match_display", true)) TvMode.UNCHANGED else TvMode.P1080_60
+        set(v) = p.edit { putString("tv_mode", v.name) }
 
     /** MediaCodec KEY_LOW_LATENCY on decoders that support it. */
     var lowLatencyDecode: Boolean

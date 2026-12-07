@@ -18,8 +18,14 @@ Everything after that is native:
   each frame is released for the next display refresh. When newer frames are already decoded,
   or the display is holding the decoder's buffers after a stall, older frames are skipped so a
   backlog can't build up. libwebrtc's own path (decode into a texture, then a GL thread draws
-  it) is kept as the "WebRTC renderer" setting, for comparison. While streaming, the TV output
-  switches to exactly 60 Hz at its current resolution.
+  it) is kept as the "WebRTC renderer" setting, for comparison.
+- **TV output:** by default the SHIELD switches to 1080p 60 Hz while streaming ("TV mode"). Its
+  UI already runs at 1080p, so the 1440p stream is scaled down, never up, and NVIDIA's AI
+  upscaler (which on the 2019 SHIELD handles video up to 63 fps) never runs; the TV scales to its
+  panel. With AI upscaling on, a frame took a median 35.8 ms from release to screen at 4K 60 Hz
+  and 26.8 ms at 1080p. NVIDIA's own "no upscaling while streaming" option only applies to its
+  GeForce NOW app (the check is hard-coded to its package). "60 Hz while streaming" keeps the
+  current resolution instead.
 - **Input:** read straight from Android's gamepad events without the usual per-refresh batching
   of stick and trigger motion, and without the keyboard app (IME) in the path. Every button
   change is sent the moment it happens from a dedicated thread, together with the per-frame
@@ -62,9 +68,10 @@ events reach RMX about 2–3 ms after the kernel sees them, and buttons about 6 
 services that filter key events (button remappers) add about 2 ms to each button press, with
 occasional presses of 10–17 ms.
 
-The largest remaining delay is the SHIELD's display path. With its HDMI output set to HDR
-(Rec.2020, 10-bit YUV 4:2:0), every SDR frame is GPU-composited, and a released frame reached
-the screen a median 34 ms later (p90 73 ms), per `dumpsys SurfaceFlinger --latency`.
+The largest remaining delay is the SHIELD's display path. Android hands the video to the display
+hardware as an overlay, but NVIDIA's driver composites it through the GPU into a scratch buffer
+when the output is HDR (it offers only HDR10 modes on this TV), so most frames reach the screen
+two refreshes after release (median 26.8 ms at 1080p, per `dumpsys SurfaceFlinger --latency`).
 
 ## Controls
 
