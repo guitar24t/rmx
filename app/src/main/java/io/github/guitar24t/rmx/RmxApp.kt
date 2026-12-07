@@ -40,6 +40,7 @@ class RmxApp : Application() {
         if (webrtcInitialized) return
         PeerConnectionFactory.initialize(
             PeerConnectionFactory.InitializationOptions.builder(this)
+                .setFieldTrials(FIELD_TRIALS)
                 .createInitializationOptions()
         )
         webrtcInitialized = true
@@ -48,5 +49,14 @@ class RmxApp : Application() {
     companion object {
         lateinit var instance: RmxApp
             private set
+
+        /**
+         * Playout delay forced to 0/0, as the playout-delay RTP extension would (Stadia and
+         * GeForce Now send it; the console doesn't). libwebrtc then hands each video frame to
+         * the decoder as soon as it's complete and renders it right away, instead of scheduling
+         * it behind its jitter estimate + decode-time margin + a fixed 10 ms render delay.
+         * Any smoothing buffer is ours (PlayoutBuffer), sized from measurements.
+         */
+        const val FIELD_TRIALS = "WebRTC-ForcePlayoutDelay/min_ms:0,max_ms:0/"
     }
 }

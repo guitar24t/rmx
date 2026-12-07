@@ -1,6 +1,5 @@
 package io.github.guitar24t.rmx.stream
 
-import android.os.SystemClock
 import org.webrtc.EncodedImage
 import org.webrtc.VideoCodecStatus
 import org.webrtc.VideoDecoder
@@ -54,7 +53,5 @@ class FrameTelemetryDecoder(
 
     override fun getImplementationName(): String = inner.implementationName
 
-    companion object {
-        fun nowMs(): Double = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
-    }
+    private fun nowMs() = StreamClock.nowMs()
 }

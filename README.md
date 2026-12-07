@@ -14,17 +14,43 @@ Everything after that is native:
 - **Video:** libwebrtc with a hardware-first decoder factory. On SHIELD the stream decodes on
   `OMX.Nvidia.h264.decode`, and RMX advertises H.264 High and Main profiles. Stock libwebrtc
   offers only Constrained Baseline on Tegra.
-- **Rendering:** into a `SurfaceView` at the stream's resolution, scaled by the display hardware.
-  While streaming, the TV output switches to exactly 60 Hz at its current resolution.
-- **Input:** read straight from Android's gamepad events and sent on the stream's input channel,
-  together with per-frame decode telemetry the console expects.
+- **Rendering:** MediaCodec decodes straight onto the `SurfaceView` (as Moonlight does), and
+  each frame is shown at the next display refresh. libwebrtc's own path (decode into a texture,
+  then a GL thread draws it) is kept as the "WebRTC renderer" setting, for comparison. While
+  streaming, the TV output switches to exactly 60 Hz at its current resolution.
+- **Input:** read straight from Android's gamepad events without the usual per-refresh batching
+  of stick and trigger motion. Every change is sent the moment it happens, together with the
+  per-frame telemetry the console expects.
 - **Latency:** decoders are configured real-time (`KEY_LOW_LATENCY` where supported,
   `KEY_PRIORITY` 0), and the stream window asks the TV for game mode (HDMI ALLM) where the
   output supports it.
 
+### Buffering
+
+libwebrtc normally holds each video frame behind its jitter estimate, a decode-time margin and
+a fixed 10 ms render delay, and also delays video to line up with audio. RMX forces its playout
+delay to zero (`WebRTC-ForcePlayoutDelay`) and gives video its own sync group, so frames are
+decoded as soon as they're complete.
+
+Any smoothing buffer is RMX's own, sized from measurements (`stream/PlayoutBuffer.kt`). For
+every frame it measures how late it arrived compared with the fastest frame of the last ~4 s.
+That lateness is measured against the console's capture timestamp, so it includes the console's
+encode time and packet pacing as well as any network jitter.
+
+- **Buffer: auto** holds frames to the 95th percentile of that lateness (capped at
+  20 ms; longer holds starved Tegra's decoder of output buffers), so frame pacing stays even.
+- **Buffer: none** (default) always shows frames immediately: lowest latency, occasional uneven
+  frames.
+
+Both modes show the measured jitter in the stats overlay. Over wired Ethernet with a 1 ms
+round trip and no loss, arrival jitter still measured 12–17 ms p95. It comes from the console,
+not the network, so Auto settles around 12–17 ms there.
+
 Measured on a SHIELD TV (2019) over Ethernet: Remote Play sends 2560×1440 at 60 fps in H.264
-Main profile at about 26 Mb/s. Decode takes about 1.5 ms, the jitter buffer is about 5 ms, and
-network round trip is 1–4 ms.
+Main profile at about 26 Mb/s. Decode takes about 1.5 ms (direct path), frame assembly in
+libwebrtc about 5 ms, and network round trip is 1–4 ms. Controller stick events reach RMX about
+3–4 ms after the kernel sees them. Any accessibility service that filters key events (button
+remappers) adds several ms to every button press.
 
 The SHIELD doesn't report HDMI ALLM support, so set the TV's picture mode to Game yourself.
 That's usually the biggest latency saving left.
@@ -54,12 +80,13 @@ adb connect <shield-ip>:5555
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Debug builds can start a stream over adb (first console in the list). `ll` and `gamemode`
-override the latency settings, for A/B tests:
+Debug builds can start a stream over adb (first console in the list). These extras override
+the settings (and persist) for A/B tests: `ll`, `gamemode`, `res` (`P720`, `P1080`, `P1080_HQ`),
+`path` (`DIRECT`, `WEBRTC`) and `buffer` (`AUTO`, `OFF`).
 
 ```sh
-adb shell am start -n io.github.guitar24t.rmx/.ui.MainActivity --ez autostart true --ez ll true --ez gamemode true
-adb logcat -s RmxStreamUi RmxDecoder   # a stats line every 10 s
+adb shell am start -n io.github.guitar24t.rmx/.ui.MainActivity --ez autostart true --es path DIRECT --es buffer AUTO
+adb logcat -s RmxStreamUi RmxDecoder RmxDirect   # a stats line every 10 s
 ```
 
 Diagnostics without the UI:

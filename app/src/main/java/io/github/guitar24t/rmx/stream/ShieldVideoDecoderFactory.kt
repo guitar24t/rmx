@@ -1,5 +1,6 @@
 package io.github.guitar24t.rmx.stream
 
+import android.util.Log
 import io.github.guitar24t.rmx.util.Codecs
 import org.webrtc.EglBase
 import org.webrtc.HardwareVideoDecoderFactory
@@ -18,13 +19,15 @@ import org.webrtc.VideoDecoderFactory
  * hardware AVC decoder exists. libwebrtc's MediaCodec decoder picks the component by MIME type,
  * not profile, so every H.264 variant still lands on the same hardware decoder.
  *
- * Hardware decoders are built by [RmxLowLatencyDecoder] (real-time MediaCodec configuration).
- * Software decoders are kept only as a fallback for non-H.264 codecs.
+ * With a [direct] target, hardware decoders render straight to the screen ([DirectVideoDecoder]).
+ * Otherwise they're built by [RmxLowLatencyDecoder] (real-time MediaCodec configuration) and
+ * feed libwebrtc's renderer. Software decoders are only a fallback for non-H.264 codecs.
  */
 class ShieldVideoDecoderFactory(
     private val sharedContext: EglBase.Context?,
     private val onFrame: ((FrameMetadata) -> Unit)? = null,
     private val lowLatency: Boolean = true,
+    private val direct: DirectVideoTarget? = null,
 ) : VideoDecoderFactory {
     private val hardware = HardwareVideoDecoderFactory(sharedContext)
     private val software = SoftwareVideoDecoderFactory()
@@ -45,6 +48,10 @@ class ShieldVideoDecoderFactory(
     }
 
     override fun createDecoder(info: VideoCodecInfo): VideoDecoder? {
+        if (direct != null) {
+            DirectVideoDecoder.create(info, direct, lowLatency, onFrame)?.let { return it }
+            Log.e("RmxDecoder", "no direct decoder for ${info.name}; nothing will be on screen")
+        }
         val hw = RmxLowLatencyDecoder.create(info, sharedContext, lowLatency) ?: hardware.createDecoder(info)
         if (hw != null) return onFrame?.let { FrameTelemetryDecoder(hw, it) } ?: hw
         return if (info.name != "H264") software.createDecoder(info) else null

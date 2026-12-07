@@ -43,7 +43,9 @@ import kotlin.coroutines.resumeWithException
 class StreamClient(
     context: Context,
     egl: EglBase,
-    private val videoSink: VideoSink,
+    /** libwebrtc renderer path; null when [direct] decodes straight to the screen. */
+    private val videoSink: VideoSink?,
+    direct: DirectVideoTarget?,
     private val prefs: StreamPrefs,
     private val listener: Listener,
 ) {
@@ -143,7 +145,7 @@ class StreamClient(
     init {
         // Native library must be loaded before any org.webrtc factory is constructed.
         RmxApp.instance.ensureWebRtc()
-        decoderFactory = ShieldVideoDecoderFactory(egl.eglBaseContext, ::onFrameMetadata, prefs.lowLatencyDecode)
+        decoderFactory = ShieldVideoDecoderFactory(egl.eglBaseContext, ::onFrameMetadata, prefs.lowLatencyDecode, direct)
         audioModule = JavaAudioDeviceModule.builder(context)
             .setUseHardwareAcousticEchoCanceler(false)
             .setUseHardwareNoiseSuppressor(false)
@@ -192,7 +194,7 @@ class StreamClient(
         Log.i(TAG, "video codec order: " + order.joinToString { "${it.name} ${it.parameters["profile-level-id"] ?: ""}".trim() })
         video.setCodecPreferences(order)
         videoTrack = video.receiver.track() as? VideoTrack
-        videoTrack?.addSink(videoSink)
+        videoSink?.let { videoTrack?.addSink(it) }
     }
 
     // ---------------------------------------------------------------- SDP / ICE
@@ -211,7 +213,31 @@ class StreamClient(
     }
 
     suspend fun setAnswer(sdp: String) =
-        setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, sdp))
+        setDescription(local = false, SessionDescription(SessionDescription.Type.ANSWER, separateVideoSync(sdp)))
+
+    /**
+     * libwebrtc lip-syncs audio and video that share an a=msid stream by delaying whichever is
+     * ahead, and audio sits behind a deeper jitter buffer, so that means holding video back.
+     * For a game stream video latency matters more than exact lip sync: video gets its own
+     * stream id, so nothing delays it to match audio.
+     */
+    private fun separateVideoSync(sdp: String): String {
+        var media = ""
+        var moved = false
+        val before = mutableListOf<String>()
+        val lines = sdp.lines().map { line ->
+            if (line.startsWith("m=")) media = line.substringAfter("m=").substringBefore(' ')
+            val isMsid = line.startsWith("a=msid:") || SSRC_MSID.containsMatchIn(line)
+            if (isMsid) before += "$media: $line"
+            if (media != "video" || !isMsid) return@map line
+            moved = true
+            if (line.startsWith("a=msid:")) line.replaceFirst(Regex("^a=msid:\\S+"), "a=msid:$VIDEO_SYNC_GROUP")
+            else line.replaceFirst(Regex("^(a=ssrc:\\d+ msid:)\\S+"), "$1$VIDEO_SYNC_GROUP")
+        }
+        Log.i(TAG, "answer msid lines: ${before.ifEmpty { listOf("none") }.joinToString(" | ")}" +
+            if (moved) " → video moved to its own sync group" else "")
+        return if (moved) lines.joinToString("\r\n") else sdp
+    }
 
     private suspend fun setDescription(local: Boolean, desc: SessionDescription) =
         suspendCancellableCoroutine { c ->
@@ -244,27 +270,67 @@ class StreamClient(
         sendText(control, JSONObject().put("message", "gamepadChanged").put("gamepadIndex", index).put("wasAdded", added))
     }
 
-    // Input queue, same rules as xbox-xcloud-player's InputQueue: controller state only goes out
-    // together with frame metadata, and metadata alone goes out once more than 5 frames are queued.
+    /**
+     * Input queue, following Greenlight's current rules: a controller change goes out the moment
+     * it happens, carrying whatever frame reports are queued (possibly none); reports alone go
+     * out once more than 5 are queued; and the controller state is repeated at least every
+     * [HEARTBEAT_MS]. The console does need frame reports flowing (input was ignored before RMX
+     * sent any), so the report-only flushes keep the newest report back: most changes then
+     * still travel with one.
+     */
     private val inputLock = Any()
     private val metadataQueue = ArrayDeque<FrameMetadata>()
     private var pendingPads: Map<Int, GamepadState>? = null
+    private var pendingSinceMs = 0.0
+    private var lastSentPads: Map<Int, GamepadState> = emptyMap()
+    private var lastPadSendMs = 0.0
     var packetsSent = 0L
         private set
 
-    /** Latest controller snapshot; sent with the next frame report (at most ~16 ms away). */
+    /**
+     * Controller changes sent the instant they happened vs. ones that waited for a frame report,
+     * and how long the send call itself takes (libwebrtc hops to its own threads inside it).
+     */
+    class InputStats {
+        var immediate = 0L
+        var waited = 0L
+        var waitMsTotal = 0.0
+        var sends = 0L
+        var sendMsTotal = 0.0
+        fun describe(): String {
+            val n = immediate + waited
+            if (n == 0L) return "no controller changes yet"
+            val avgWait = if (waited > 0) waitMsTotal / waited else 0.0
+            val avgSend = if (sends > 0) sendMsTotal / sends else 0.0
+            return "sent at once %.0f%% · waits avg %.1f ms · send call %.1f ms".format(100.0 * immediate / n, avgWait, avgSend)
+        }
+    }
+    val inputStats = InputStats()
+
+    /** Latest controller snapshot; sent now if there's a frame report to carry it. */
     fun queueGamepads(pads: Map<Int, GamepadState>) {
         if (pads.isEmpty()) return
         synchronized(inputLock) {
-            pendingPads = pads.mapValues { it.value.copyState() }
+            val snapshot = pads.mapValues { it.value.copyState() }
+            if (pendingPads == null) {
+                if (snapshot == lastSentPads) return
+                pendingSinceMs = StreamClock.nowMs()
+            }
+            pendingPads = snapshot
             trySendInputLocked()
         }
     }
 
-    @Volatile private var lastFrameAtMs = 0.0
+    /** Called every few ms: repeats the controller state if nothing went out for [HEARTBEAT_MS]. */
+    fun inputHeartbeat() = synchronized(inputLock) {
+        if (!inputReady || lastSentPads.isEmpty() || pendingPads != null) return@synchronized
+        if (StreamClock.nowMs() - lastPadSendMs < HEARTBEAT_MS) return@synchronized
+        val frames = metadataQueue.toList()
+        metadataQueue.clear()
+        sendInputLocked(frames, lastSentPads, change = false)
+    }
 
     private fun onFrameMetadata(m: FrameMetadata) {
-        lastFrameAtMs = m.decodedMs
         synchronized(inputLock) {
             metadataQueue.addLast(m)
             while (metadataQueue.size > 30) metadataQueue.removeFirst()
@@ -275,22 +341,36 @@ class StreamClient(
     private fun trySendInputLocked() {
         if (!inputReady) return
         val pads = pendingPads
-        if (metadataQueue.isEmpty()) {
-            // No video (not started, or stalled): don't let input wait on frame reports forever,
-            // or the controller can't even bring a stuck console back.
-            if (pads != null && FrameTelemetryDecoder.nowMs() - lastFrameAtMs > 500) {
-                pendingPads = null
-                sendBinary(input, encoder.packet(emptyList(), pads))
-                packetsSent++
-            }
+        if (pads != null) {
+            val frames = metadataQueue.toList()
+            metadataQueue.clear()
+            sendInputLocked(frames, pads, change = true)
             return
         }
-        if (pads == null && metadataQueue.size <= 5) return
-        val frames = metadataQueue.toList()
-        metadataQueue.clear()
-        pendingPads = null
-        sendBinary(input, encoder.packet(frames, pads ?: emptyMap()))
+        if (metadataQueue.size > 5) {
+            val newest = metadataQueue.removeLast()
+            val frames = metadataQueue.toList()
+            metadataQueue.clear()
+            metadataQueue.addLast(newest)
+            sendInputLocked(frames, lastSentPads, change = false)
+        }
+    }
+
+    private fun sendInputLocked(frames: List<FrameMetadata>, pads: Map<Int, GamepadState>, change: Boolean) {
+        val start = StreamClock.nowMs()
+        sendBinary(input, encoder.packet(frames, pads))
         packetsSent++
+        if (pads.isNotEmpty()) lastPadSendMs = StreamClock.nowMs()
+        inputStats.sends++
+        inputStats.sendMsTotal += StreamClock.nowMs() - start
+        if (!change) return
+        val waited = start - pendingSinceMs
+        if (waited < 1.0) inputStats.immediate++ else {
+            inputStats.waited++
+            inputStats.waitMsTotal += waited
+        }
+        lastSentPads = pads
+        pendingPads = null
     }
 
     fun requestKeyframe(ifr: Boolean = false) {
@@ -448,7 +528,7 @@ class StreamClient(
         if (closed) return
         closed = true
         inputReady = false
-        runCatching { videoTrack?.removeSink(videoSink) }
+        runCatching { videoSink?.let { videoTrack?.removeSink(it) } }
         runCatching { pc.close() }
         for (dc in listOf(chat, control, input, message)) runCatching {
             dc.unregisterObserver()
@@ -476,6 +556,10 @@ class StreamClient(
 
     companion object {
         private const val TAG = "RmxStream"
+        private const val VIDEO_SYNC_GROUP = "rmx-video"
+        /** Greenlight repeats controller state at least this often. */
+        private const val HEARTBEAT_MS = 33.0
+        private val SSRC_MSID = Regex("^a=ssrc:\\d+ msid:")
         /** Fixed key the web client sends in authorizationRequest. */
         private const val ACCESS_KEY = "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"
     }

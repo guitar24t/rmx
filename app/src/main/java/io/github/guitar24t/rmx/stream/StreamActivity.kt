@@ -17,6 +17,9 @@ import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -31,27 +34,36 @@ import io.github.guitar24t.rmx.util.DisplayModes
 import io.github.guitar24t.rmx.xhome.HttpException
 import io.github.guitar24t.rmx.xhome.XHomeSession
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.webrtc.EglBase
 import org.webrtc.PeerConnection
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 
 /**
- * Full-screen Remote Play stream: xHome session setup, native WebRTC with hardware decode into
- * a SurfaceView, controller input, rumble, and an optional stats overlay.
+ * Full-screen Remote Play stream: xHome session setup, native WebRTC with hardware decode
+ * straight onto a SurfaceView (or libwebrtc's GL renderer, for comparison), unbatched
+ * controller input, rumble, and an optional stats overlay.
  *
  * Exit: Back on the remote, hold Back on a controller, or LB+RB+View+Menu together.
  */
 class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.InputDeviceListener {
     private val app get() = RmxApp.instance
     private lateinit var prefs: StreamPrefs
-    private lateinit var renderer: SurfaceViewRenderer
+    private lateinit var root: FrameLayout
+    /** libwebrtc's GL renderer ([VideoPath.WEBRTC]). */
+    private var renderer: SurfaceViewRenderer? = null
+    /** MediaCodec renders here directly ([VideoPath.DIRECT]). */
+    private var surfaceView: SurfaceView? = null
+    private val surfaceReady = CompletableDeferred<Surface>()
+    private var direct: DirectVideoTarget? = null
     private lateinit var statusView: TextView
     private lateinit var statsView: TextView
     private val egl: EglBase = EglBase.create()
@@ -70,6 +82,28 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     private var keepaliveJob: Job? = null
     private var channelsReady = false
     private var padPackets = 0L
+    /** Controller event delivery delay (kernel event timestamp → our handler), keys and sticks apart. */
+    private class DispatchStats {
+        var events = 0
+        var batched = 0
+        var msTotal = 0L
+        var msMax = 0L
+        fun add(delay: Long, isBatched: Boolean) {
+            events++
+            if (isBatched) batched++
+            msTotal += delay
+            if (delay > msMax) msMax = delay
+        }
+        fun take(label: String, showBatched: Boolean): String? {
+            if (events == 0) return null
+            val text = "$label %.1f/%d ms".format(msTotal.toDouble() / events, msMax) +
+                if (showBatched) " (batched %.0f%%)".format(100.0 * batched / events) else ""
+            events = 0; batched = 0; msTotal = 0; msMax = 0
+            return text
+        }
+    }
+    private val keyDispatch = DispatchStats()
+    private val stickDispatch = DispatchStats()
     private var idleWarned = false
     private var firstFrameSeen = false
     private var restartsLeft = 1
@@ -97,11 +131,23 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             DisplayModes.apply(this, mode)
         }
 
-        renderer = SurfaceViewRenderer(this).apply {
-            init(egl.eglBaseContext, rendererEvents)
-            setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
-            // Let the display hardware scale the decoded frame instead of the GPU.
-            setEnableHardwareScaler(true)
+        val video: View = if (prefs.videoPath == VideoPath.DIRECT) {
+            SurfaceView(this).apply {
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    override fun surfaceCreated(holder: SurfaceHolder) {
+                        surfaceReady.complete(holder.surface)
+                    }
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                    override fun surfaceDestroyed(holder: SurfaceHolder) {}
+                })
+            }.also { surfaceView = it }
+        } else {
+            SurfaceViewRenderer(this).apply {
+                init(egl.eglBaseContext, rendererEvents)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                // Let the display hardware scale the decoded frame instead of the GPU.
+                setEnableHardwareScaler(true)
+            }.also { renderer = it }
         }
         statusView = TextView(this).apply {
             setTextColor(Color.WHITE)
@@ -117,14 +163,19 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             setPadding(18, 12, 18, 12)
             visibility = if (prefs.showStats) View.VISIBLE else View.GONE
         }
-        setContentView(FrameLayout(this).apply {
+        root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
-            addView(renderer, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
+            // Focusable so it can hold focus and ask for unbatched controller events.
+            isFocusable = true
+            isFocusableInTouchMode = true
+            addView(video, FrameLayout.LayoutParams(-1, -1, Gravity.CENTER))
             addView(statusView, FrameLayout.LayoutParams(-1, -1))
             addView(statsView, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
                 setMargins(24, 24, 24, 24)
             })
-        })
+        }
+        setContentView(root)
+        requestUnbufferedInput()
 
         (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(this, handler)
         handler.post(statsTick)
@@ -156,7 +207,18 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             Log.i(TAG, "console addresses: ${RemoteCandidates.consoleAddresses(config).keys}")
 
             status("Connecting…")
-            val c = StreamClient(this, egl, renderer, prefs, this)
+            val target = if (prefs.videoPath == VideoPath.DIRECT) {
+                val surface = withTimeoutOrNull(5_000) { surfaceReady.await() }
+                    ?: throw IllegalStateException("the video surface never appeared")
+                DirectVideoTarget(
+                    surface,
+                    PlayoutBuffer(prefs.bufferMode),
+                    onSize = { w, h -> runOnUiThread { fitVideo(w, h) } },
+                    onFirstFrame = { onFirstFrame() },
+                )
+            } else null
+            direct = target
+            val c = StreamClient(this, egl, renderer, target, prefs, this)
             client = c
             val offer = c.createOffer()
             val answer = exchangeOffer(s, offer)
@@ -253,7 +315,8 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         channelsReady = true
         // Controllers that already sent input; others are announced on their first event.
         for (index in tracker.connectedIndices.distinct()) client?.announceGamepad(index, true)
-        handler.post(inputTick)
+        sendPads()
+        handler.post(inputHeartbeat)
         startVideoWatchdog()
     }
 
@@ -281,7 +344,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     }
 
     private suspend fun restartSession() {
-        handler.removeCallbacks(inputTick)
+        handler.removeCallbacks(inputHeartbeat)
         keepaliveJob?.cancel()
         channelsReady = false
         client?.close()
@@ -322,13 +385,34 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
 
     // ------------------------------------------------------------------ input
 
-    private val inputTick = object : Runnable {
+    /**
+     * Android normally batches joystick motion (sticks, triggers, hat d-pads) and delivers it
+     * once per display refresh: up to ~16 ms of added delay. Ask for every event as soon as it
+     * arrives, as Moonlight does. Only counts for the focused view's chain, so the root holds
+     * focus, and it's re-applied whenever the window gets focus back (after menus/dialogs).
+     */
+    private fun requestUnbufferedInput() {
+        if (Build.VERSION.SDK_INT < 30) return
+        if (!root.isFocused) root.requestFocus()
+        // Reset first: an unchanged value isn't propagated up to the window again.
+        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_NONE)
+        root.requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_JOYSTICK or InputDevice.SOURCE_CLASS_BUTTON)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) requestUnbufferedInput()
+    }
+
+    /** Repeats the controller state when idle (changes themselves are sent as they happen). */
+    private val inputHeartbeat = object : Runnable {
         override fun run() {
-            sendPads()
-            handler.postDelayed(this, 16)
+            client?.inputHeartbeat()
+            handler.postDelayed(this, 10)
         }
     }
 
+    /** Input is event-driven: every controller change goes out right away (see StreamClient's queue). */
     private fun sendPads() {
         val c = client ?: return
         if (idleWarned && tracker.connectedIndices.any { tracker.state(it).buttons != 0 }) {
@@ -338,7 +422,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         if (!channelsReady || menu != null) return
         val pads = tracker.connectedIndices.associateWith { tracker.state(it) }
         c.queueGamepads(pads)
-        if (++padPackets % 300 == 1L) Log.d(TAG, "pad tick #$padPackets: ${pads.mapValues { "btn=0x${Integer.toHexString(it.value.buttons)} lx=${"%.2f".format(it.value.leftX)}" }} packets sent=${c.packetsSent}")
+        if (++padPackets % 300 == 1L) Log.d(TAG, "pad change #$padPackets: ${pads.mapValues { "btn=0x${Integer.toHexString(it.value.buttons)} lx=${"%.2f".format(it.value.leftX)}" }} packets sent=${c.packetsSent}")
     }
 
     private val showMenuRunnable = Runnable { showMenu() }
@@ -352,6 +436,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             return super.dispatchKeyEvent(event)
         }
         val fromPad = GamepadState.isGamepad(event.device)
+        if (fromPad) keyDispatch.add(SystemClock.uptimeMillis() - event.eventTime, false)
         if (event.repeatCount == 0) Log.d(TAG, "key ${KeyEvent.keyCodeToString(event.keyCode)} action=${event.action} dev=${event.deviceId} '${event.device?.name}' pad=$fromPad")
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (!fromPad) {
@@ -377,8 +462,21 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         return super.dispatchKeyEvent(event)
     }
 
-    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean =
-        tracker.onMotion(event) || super.dispatchGenericMotionEvent(event)
+    override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (tracker.onMotion(event)) {
+            // A batched event carries the older samples as history; its first sample is the oldest.
+            val oldest = if (event.historySize > 0) event.getHistoricalEventTime(0) else event.eventTime
+            stickDispatch.add(SystemClock.uptimeMillis() - oldest, event.historySize > 0)
+            return true
+        }
+        return super.dispatchGenericMotionEvent(event)
+    }
+
+    /** Since the last call: average/max delivery delay (keys, sticks) and share of batched stick events. */
+    private fun takeDispatchStats(): String {
+        val parts = listOfNotNull(keyDispatch.take("keys", false), stickDispatch.take("sticks", true))
+        return if (parts.isEmpty()) "delivery: no controller events" else "delivery " + parts.joinToString(" · ")
+    }
 
     override fun onInputDeviceAdded(deviceId: Int) {} // announced on first input instead
 
@@ -446,13 +544,25 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         finish()
     }
 
+    private var dispatchSummary = ""
+
     private val statsTick = object : Runnable {
         override fun run() {
             val visible = statsView.visibility == View.VISIBLE
             val logNow = ++statsTicks % 10 == 0 // a stats line in logcat every 10 s, overlay or not
             if (visible || logNow) {
-                client?.stats { report ->
-                    val text = statsFormatter.format(report)
+                // Dispatch stats cover the last overlay second, or the last 10 s when only logging.
+                dispatchSummary = takeDispatchStats()
+                val c = client
+                val target = direct
+                val extras = listOfNotNull(
+                    if (target != null) "render: direct · ${target.buffer.describe()}" else "render: WebRTC GL renderer",
+                    c?.let { "input: ${it.inputStats.describe()}" },
+                    dispatchSummary,
+                )
+                val size = target?.takeIf { it.width > 0 }?.let { it.width to it.height }
+                c?.stats { report ->
+                    val text = statsFormatter.format(report, size, extras)
                     if (logNow) Log.i(TAG, "stats: " + text.replace('\n', '|'))
                     if (visible) runOnUiThread { statsView.text = text }
                 }
@@ -461,17 +571,31 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         }
     }
 
-    private val rendererEvents = object : RendererCommon.RendererEvents {
-        override fun onFirstFrameRendered() {
-            runOnUiThread {
-                firstFrameSeen = true
-                if (!ended) statusView.visibility = View.GONE
-            }
-            client?.stats { report ->
-                statsFormatter.format(report)
-                Log.i(TAG, "first frame; decoder = ${statsFormatter.lastDecoder}")
-            }
+    /** Any thread. */
+    private fun onFirstFrame() {
+        runOnUiThread {
+            firstFrameSeen = true
+            if (!ended) statusView.visibility = View.GONE
         }
+        client?.stats { report ->
+            statsFormatter.format(report)
+            Log.i(TAG, "first frame; decoder = ${statsFormatter.lastDecoder}")
+        }
+    }
+
+    /** Direct path: size the SurfaceView to the video's aspect ratio, centered (letterboxed). */
+    private fun fitVideo(w: Int, h: Int) {
+        val v = surfaceView ?: return
+        val cw = root.width
+        val ch = root.height
+        if (w <= 0 || h <= 0 || cw <= 0 || ch <= 0) return
+        val scale = minOf(cw.toFloat() / w, ch.toFloat() / h)
+        v.layoutParams = FrameLayout.LayoutParams((w * scale).toInt(), (h * scale).toInt(), Gravity.CENTER)
+        Log.i(TAG, "video ${w}x$h → view ${(w * scale).toInt()}x${(h * scale).toInt()}")
+    }
+
+    private val rendererEvents = object : RendererCommon.RendererEvents {
+        override fun onFirstFrameRendered() = onFirstFrame()
 
         override fun onFrameResolutionChanged(width: Int, height: Int, rotation: Int) {
             Log.i(TAG, "video ${width}x$height rot=$rotation")
@@ -499,7 +623,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     }
 
     private fun teardown() {
-        handler.removeCallbacks(inputTick)
+        handler.removeCallbacks(inputHeartbeat)
         keepaliveJob?.cancel()
         channelsReady = false
         client?.close()
@@ -521,7 +645,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         handler.removeCallbacksAndMessages(null)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(this)
         teardown()
-        renderer.release()
+        renderer?.release()
         egl.release()
         super.onDestroy()
     }

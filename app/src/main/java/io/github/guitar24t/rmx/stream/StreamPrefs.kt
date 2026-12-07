@@ -10,6 +10,20 @@ enum class H264Profile(val label: String, val prefixes: List<String>) {
     BASELINE("Baseline", listOf("42e", "420")),
 }
 
+/** How decoded video reaches the screen. */
+enum class VideoPath(val label: String) {
+    /** MediaCodec renders straight onto the SurfaceView (Moonlight-style). */
+    DIRECT("direct"),
+    /** libwebrtc's own decoder → OpenGL renderer (the original path, kept for comparison). */
+    WEBRTC("WebRTC renderer"),
+}
+
+/** Frame hold before display, direct path only (see PlayoutBuffer). */
+enum class BufferMode(val label: String) {
+    AUTO("auto"),
+    OFF("none"),
+}
+
 class StreamPrefs(context: Context) {
     private val p = context.getSharedPreferences("stream", Context.MODE_PRIVATE)
 
@@ -35,6 +49,14 @@ class StreamPrefs(context: Context) {
     var gameMode: Boolean
         get() = p.getBoolean("game_mode", true)
         set(v) = p.edit { putBoolean("game_mode", v) }
+
+    var videoPath: VideoPath
+        get() = runCatching { VideoPath.valueOf(p.getString("video_path", null)!!) }.getOrDefault(VideoPath.DIRECT)
+        set(v) = p.edit { putString("video_path", v.name) }
+
+    var bufferMode: BufferMode
+        get() = runCatching { BufferMode.valueOf(p.getString("buffer", null)!!) }.getOrDefault(BufferMode.OFF)
+        set(v) = p.edit { putString("buffer", v.name) }
 
     var showStats: Boolean
         get() = p.getBoolean("stats", false)

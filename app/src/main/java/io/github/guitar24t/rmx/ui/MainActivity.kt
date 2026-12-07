@@ -11,9 +11,11 @@ import androidx.lifecycle.lifecycleScope
 import io.github.guitar24t.rmx.BuildConfig
 import io.github.guitar24t.rmx.RmxApp
 import io.github.guitar24t.rmx.auth.LoginActivity
+import io.github.guitar24t.rmx.stream.BufferMode
 import io.github.guitar24t.rmx.stream.H264Profile
 import io.github.guitar24t.rmx.stream.StreamActivity
 import io.github.guitar24t.rmx.stream.StreamPrefs
+import io.github.guitar24t.rmx.stream.VideoPath
 import io.github.guitar24t.rmx.xhome.StreamResolution
 import android.app.AlertDialog
 import io.github.guitar24t.rmx.xhome.Console
@@ -124,11 +126,15 @@ class MainActivity : ComponentActivity() {
         lateinit var displayButton: android.widget.Button
         lateinit var statsButton: android.widget.Button
         lateinit var latencyButton: android.widget.Button
+        lateinit var pathButton: android.widget.Button
+        lateinit var bufferButton: android.widget.Button
         fun labels() {
             resButton.text = "Quality: ${prefs.resolution.label}"
             profileButton.text = "H.264: ${prefs.profile.label}"
             displayButton.text = "TV mode: ${if (prefs.matchDisplay) "60 Hz while streaming" else "unchanged"}"
             statsButton.text = "Stats: ${if (prefs.showStats) "on" else "off"}"
+            pathButton.text = "Video: ${prefs.videoPath.label}"
+            bufferButton.text = "Buffer: ${if (prefs.videoPath == VideoPath.DIRECT) prefs.bufferMode.label else "n/a (direct only)"}"
             latencyButton.text = "Latency: ${listOfNotNull("LL decode".takeIf { prefs.lowLatencyDecode }, "TV game mode".takeIf { prefs.gameMode }).ifEmpty { listOf("standard") }.joinToString(" + ")}"
         }
         resButton = tvButton("") {
@@ -152,9 +158,20 @@ class MainActivity : ComponentActivity() {
             }
             labels()
         }
+        pathButton = tvButton("") {
+            val all = VideoPath.entries
+            prefs.videoPath = all[(all.indexOf(prefs.videoPath) + 1) % all.size]; labels()
+        }
+        bufferButton = tvButton("") {
+            val all = BufferMode.entries
+            prefs.bufferMode = all[(all.indexOf(prefs.bufferMode) + 1) % all.size]; labels()
+        }
         labels()
         for (b in listOf(resButton, profileButton, displayButton, latencyButton, statsButton)) settings.addWithMargin(b, end = dp(16))
-        root.addWithMargin(settings, bottom = dp(24))
+        root.addWithMargin(settings, bottom = dp(16))
+        val videoSettings = row()
+        for (b in listOf(pathButton, bufferButton)) videoSettings.addWithMargin(b, end = dp(16))
+        root.addWithMargin(videoSettings, bottom = dp(24))
 
         status = label("", 18f, muted = true)
         root.addWithMargin(status, bottom = dp(16))
@@ -192,6 +209,8 @@ class MainActivity : ComponentActivity() {
                     if (intent.hasExtra("ll")) prefs.lowLatencyDecode = intent.getBooleanExtra("ll", true)
                     if (intent.hasExtra("gamemode")) prefs.gameMode = intent.getBooleanExtra("gamemode", true)
                     intent.getStringExtra("res")?.let { r -> StreamResolution.entries.firstOrNull { it.name == r }?.let { prefs.resolution = it } }
+                    intent.getStringExtra("path")?.let { v -> VideoPath.entries.firstOrNull { it.name == v }?.let { prefs.videoPath = it } }
+                    intent.getStringExtra("buffer")?.let { v -> BufferMode.entries.firstOrNull { it.name == v }?.let { prefs.bufferMode = it } }
                     startActivity(StreamActivity.intent(this@MainActivity, consoles[0].serverId, consoles[0].deviceName))
                 }
                 render(if (consoles.isEmpty()) "No consoles found. Enable Remote Play on your Xbox (Settings › Devices & connections › Remote features)." else "Pick a console:", consoles)
