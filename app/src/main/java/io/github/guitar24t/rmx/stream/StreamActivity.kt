@@ -200,12 +200,16 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         session = s
         try {
             status("Starting Remote Play on $consoleName…")
+            Log.i(TAG, "previous session: ${SessionLog.describePrevious(app)}")
             val stale = withContext(Dispatchers.IO) { s.endStaleSessions() }
             if (stale > 0) {
                 status("Closed $stale old session(s). Starting Remote Play…")
                 delay(2_000)
             }
-            withContext(Dispatchers.IO) { s.start(serverId) }
+            withContext(Dispatchers.IO) {
+                s.start(serverId)
+                s.sessionId?.let { SessionLog.started(app, it) }
+            }
             waitForProvisioned(s)
             val config = withContext(Dispatchers.IO) { s.configuration() }
             Log.i(TAG, "console addresses: ${RemoteCandidates.consoleAddresses(config).keys}")
@@ -336,6 +340,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
             client?.requestKeyframe(ifr = true)
             delay(7_000)
             if (firstFrameSeen || ended) return@launch
+            session?.let { s -> Log.w(TAG, "no-video diagnostics: " + withContext(Dispatchers.IO) { s.diagnostics() }) }
             if (restartsLeft-- > 0) {
                 Log.w(TAG, "still no video; restarting the session")
                 status("No video from $consoleName. Restarting the stream…")
@@ -353,7 +358,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         client = null
         val old = session
         session = null
-        withContext(Dispatchers.IO) { runCatching { old?.stop() } }
+        withContext(Dispatchers.IO) { old?.let { endSession(it, "restart") } }
         delay(2_000)
         runSession()
     }
@@ -627,9 +632,14 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         client = null
         val s = session
         session = null
-        if (s?.sessionId != null) app.appScope.launch {
-            runCatching { s.stop() }.onFailure { Log.w(TAG, "session stop failed: ${it.message}") }
-        }
+        if (s?.sessionId != null) app.appScope.launch { endSession(s, "closed") }
+    }
+
+    /** IO thread: ends the session on the service and records how it ended. */
+    private fun endSession(s: XHomeSession, reason: String) {
+        val id = s.sessionId ?: return
+        val ok = s.stop()
+        SessionLog.ended(app, id, if (ok) "ended cleanly ($reason)" else "end request failed ($reason)")
     }
 
     override fun onStop() {

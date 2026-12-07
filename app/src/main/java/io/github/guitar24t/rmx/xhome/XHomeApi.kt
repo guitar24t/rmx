@@ -119,10 +119,12 @@ class XHomeApi(private val http: OkHttpClient) {
         }
     }
 
-    internal fun delete(url: String, bearer: String?, headers: Map<String, String> = emptyMap()) {
+    /** Returns the HTTP status (2xx); throws [HttpException] otherwise. */
+    internal fun delete(url: String, bearer: String?, headers: Map<String, String> = emptyMap()): Int {
         val req = Request.Builder().url(url).delete().applyHeaders(bearer, headers).build()
         http.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw HttpException(resp.code, resp.body.string())
+            return resp.code
         }
     }
 

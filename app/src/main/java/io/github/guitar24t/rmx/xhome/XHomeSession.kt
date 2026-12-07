@@ -52,8 +52,9 @@ class XHomeSession(
     fun endStaleSessions(): Int {
         val text = runCatching { api.get("$base/v5/sessions/home/active", gsToken, headers) }
             .onFailure { Log.w(TAG, "active sessions unavailable: ${it.message}") }
-            .getOrNull()?.takeIf { it.isNotBlank() } ?: return 0
-        Log.i(TAG, "active sessions: ${text.take(500)}")
+            .getOrNull() ?: return 0
+        Log.i(TAG, "active sessions: ${text.take(500).ifBlank { "(empty response)" }}")
+        if (text.isBlank()) return 0
         val list: JSONArray = when (val v = org.json.JSONTokener(text).nextValue()) {
             is JSONArray -> v
             is JSONObject -> v.optJSONArray("sessions") ?: v.optJSONArray("results") ?: JSONArray().put(v)
@@ -66,7 +67,7 @@ class XHomeSession(
             val id = o.optString("sessionId").ifEmpty { path.substringAfterLast('/') }
             if (id.isEmpty()) continue
             runCatching { api.delete("$base/v5/sessions/home/$id", gsToken, headers) }
-                .onSuccess { ended++; Log.i(TAG, "ended stale session $id") }
+                .onSuccess { ended++; Log.i(TAG, "ended stale session $id: HTTP $it") }
                 .onFailure { Log.w(TAG, "couldn't end session $id: ${it.message}") }
         }
         return ended
@@ -155,9 +156,20 @@ class XHomeSession(
         api.post(url("keepalive"), "{}", gsToken, headers)
     }
 
-    fun stop() {
-        val id = sessionId ?: return
-        api.delete("$base/v5/sessions/home/$id", gsToken, headers)
+    /** Ends the session on the service; logs and returns whether it succeeded. */
+    fun stop(): Boolean {
+        val id = sessionId ?: return true
+        return runCatching { api.delete("$base/v5/sessions/home/$id", gsToken, headers) }
+            .onSuccess { Log.i(TAG, "session $id ended: HTTP $it") }
+            .onFailure { Log.w(TAG, "ending session $id failed: ${it.message}") }
+            .isSuccess
+    }
+
+    /** For diagnostics: the session's state and the service's active-session list, as returned. */
+    fun diagnostics(): String {
+        val state = runCatching { api.get(url("state"), gsToken, headers) }.getOrElse { "error: ${it.message}" }
+        val active = runCatching { api.get("$base/v5/sessions/home/active", gsToken, headers) }.getOrElse { "error: ${it.message}" }
+        return "state=${state.take(600).ifBlank { "(empty)" }} active=${active.take(600).ifBlank { "(empty)" }}"
     }
 
     private suspend fun awaitExchange(kind: String, timeoutMs: Long): String {

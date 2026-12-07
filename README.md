@@ -97,8 +97,16 @@ the settings (and persist) for A/B tests: `ll`, `gamemode`, `res` (`P720`, `P108
 
 ```sh
 adb shell am start -n io.github.guitar24t.rmx/.ui.MainActivity --ez autostart true --es path DIRECT --es buffer AUTO
-adb logcat -s RmxStreamUi RmxDecoder RmxDirect   # a stats line every 10 s
+adb logcat -s RmxStreamUi RmxDecoder RmxDirect RmxSession   # a stats line every 10 s
+# End the stream cleanly (MainActivity is singleTask, so the stream screen closes and the
+# session is ended on the service). `am force-stop` instead leaves the session open.
+adb shell am start -n io.github.guitar24t.rmx/.ui.MainActivity
 ```
+
+Each start logs how the previous session ended (`previous session: ended cleanly … / never
+ended (app killed or crashed)`), the service's active-session list, and the result of every
+end request. When the console sends no video, the session state and active-session list are
+logged before RMX retries (`no-video diagnostics:`).
 
 Diagnostics without the UI:
 
