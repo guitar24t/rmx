@@ -2,6 +2,9 @@ package io.github.guitar24t.rmx.stream
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Process
 import android.util.Log
 import io.github.guitar24t.rmx.RmxApp
 import kotlinx.coroutines.CompletableDeferred
@@ -31,6 +34,7 @@ import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.ceil
 
 /**
  * The native side of an xHome stream: one PeerConnection with the four channels the console
@@ -271,32 +275,40 @@ class StreamClient(
     }
 
     /**
-     * Input queue, following Greenlight's current rules: a controller change goes out the moment
-     * it happens, carrying whatever frame reports are queued (possibly none); reports alone go
-     * out once more than 5 are queued; and the controller state is repeated at least every
-     * [HEARTBEAT_MS]. The console does need frame reports flowing (input was ignored before RMX
-     * sent any), so the report-only flushes keep the newest report back: most changes then
-     * still travel with one.
+     * Input path. Everything here runs on one dedicated thread ([inputHandler]): the main thread
+     * only posts controller snapshots and the decoder thread only posts frame reports, so neither
+     * blocks in DataChannel.send (~0.8 ms; libwebrtc hops to its own threads inside it) and
+     * there's no lock to wait on.
+     *
+     * Rules (Greenlight's current input queue, plus a rate limit):
+     * - a button change goes out at once, carrying whatever frame reports are queued;
+     * - stick/trigger-only changes go out at most every [AXIS_MIN_INTERVAL_MS] (1 kHz
+     *   controllers would otherwise queue sends faster than they complete);
+     * - reports alone go out once more than 5 are queued, keeping the newest back so the next
+     *   change usually still carries one (the console ignores input until reports flow);
+     * - the controller state repeats at least every [HEARTBEAT_MS].
      */
-    private val inputLock = Any()
+    private val inputThread = HandlerThread("RmxInput", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
+    private val inputHandler = Handler(inputThread.looper)
     private val metadataQueue = ArrayDeque<FrameMetadata>()
     private var pendingPads: Map<Int, GamepadState>? = null
     private var pendingSinceMs = 0.0
     private var lastSentPads: Map<Int, GamepadState> = emptyMap()
     private var lastPadSendMs = 0.0
-    var packetsSent = 0L
+    private var axisFlushScheduled = false
+    @Volatile var packetsSent = 0L
         private set
 
     /**
-     * Controller changes sent the instant they happened vs. ones that waited for a frame report,
-     * and how long the send call itself takes (libwebrtc hops to its own threads inside it).
+     * Controller changes sent the instant they happened vs. ones that waited (axis rate limit,
+     * or input not ready yet), and how long the send call itself takes.
      */
     class InputStats {
-        var immediate = 0L
-        var waited = 0L
-        var waitMsTotal = 0.0
-        var sends = 0L
-        var sendMsTotal = 0.0
+        @Volatile var immediate = 0L
+        @Volatile var waited = 0L
+        @Volatile var waitMsTotal = 0.0
+        @Volatile var sends = 0L
+        @Volatile var sendMsTotal = 0.0
         fun describe(): String {
             val n = immediate + waited
             if (n == 0L) return "no controller changes yet"
@@ -307,63 +319,52 @@ class StreamClient(
     }
     val inputStats = InputStats()
 
-    /** Latest controller snapshot; sent now if there's a frame report to carry it. */
+    /** Any thread: latest controller snapshot. */
     fun queueGamepads(pads: Map<Int, GamepadState>) {
         if (pads.isEmpty()) return
-        synchronized(inputLock) {
-            val snapshot = pads.mapValues { it.value.copyState() }
-            if (pendingPads == null) {
-                if (snapshot == lastSentPads) return
-                pendingSinceMs = StreamClock.nowMs()
-            }
-            pendingPads = snapshot
-            trySendInputLocked()
-        }
+        val snapshot = pads.mapValues { it.value.copyState() }
+        val at = StreamClock.nowMs()
+        inputHandler.post { onPadsChanged(snapshot, at) }
     }
 
-    /** Called every few ms: repeats the controller state if nothing went out for [HEARTBEAT_MS]. */
-    fun inputHeartbeat() = synchronized(inputLock) {
-        if (!inputReady || lastSentPads.isEmpty() || pendingPads != null) return@synchronized
-        if (StreamClock.nowMs() - lastPadSendMs < HEARTBEAT_MS) return@synchronized
-        val frames = metadataQueue.toList()
-        metadataQueue.clear()
-        sendInputLocked(frames, lastSentPads, change = false)
-    }
-
+    /** Decoder thread: one frame was decoded and released for display. */
     private fun onFrameMetadata(m: FrameMetadata) {
-        synchronized(inputLock) {
+        inputHandler.post {
             metadataQueue.addLast(m)
             while (metadataQueue.size > 30) metadataQueue.removeFirst()
-            trySendInputLocked()
+            when {
+                pendingPads != null && !axisFlushScheduled -> sendPending()
+                pendingPads == null && metadataQueue.size > 5 -> sendState(keepNewestReport = true)
+            }
         }
     }
 
-    private fun trySendInputLocked() {
-        if (!inputReady) return
-        val pads = pendingPads
-        if (pads != null) {
-            val frames = metadataQueue.toList()
-            metadataQueue.clear()
-            sendInputLocked(frames, pads, change = true)
-            return
-        }
-        if (metadataQueue.size > 5) {
-            val newest = metadataQueue.removeLast()
-            val frames = metadataQueue.toList()
-            metadataQueue.clear()
-            metadataQueue.addLast(newest)
-            sendInputLocked(frames, lastSentPads, change = false)
+    private fun onPadsChanged(snapshot: Map<Int, GamepadState>, at: Double) {
+        if (snapshot == (pendingPads ?: lastSentPads)) return
+        if (pendingPads == null) pendingSinceMs = at
+        pendingPads = snapshot
+        val buttonsChanged = snapshot.keys != lastSentPads.keys ||
+            snapshot.any { (i, s) -> lastSentPads[i]?.buttons != s.buttons }
+        val sinceLast = StreamClock.nowMs() - lastPadSendMs
+        if (buttonsChanged || sinceLast >= AXIS_MIN_INTERVAL_MS) {
+            sendPending()
+        } else if (!axisFlushScheduled) {
+            axisFlushScheduled = true
+            inputHandler.postDelayed({
+                axisFlushScheduled = false
+                sendPending()
+            }, ceil(AXIS_MIN_INTERVAL_MS - sinceLast).toLong().coerceAtLeast(1))
         }
     }
 
-    private fun sendInputLocked(frames: List<FrameMetadata>, pads: Map<Int, GamepadState>, change: Boolean) {
+    /** Input thread. */
+    private fun sendPending() {
+        val pads = pendingPads ?: return
+        if (!inputReady) return // sent once the channels are set up
+        val frames = metadataQueue.toList()
+        metadataQueue.clear()
         val start = StreamClock.nowMs()
-        sendBinary(input, encoder.packet(frames, pads))
-        packetsSent++
-        if (pads.isNotEmpty()) lastPadSendMs = StreamClock.nowMs()
-        inputStats.sends++
-        inputStats.sendMsTotal += StreamClock.nowMs() - start
-        if (!change) return
+        send(frames, pads)
         val waited = start - pendingSinceMs
         if (waited < 1.0) inputStats.immediate++ else {
             inputStats.waited++
@@ -371,6 +372,37 @@ class StreamClient(
         }
         lastSentPads = pads
         pendingPads = null
+    }
+
+    /** Input thread: report-only flush or heartbeat, repeating the last controller state. */
+    private fun sendState(keepNewestReport: Boolean) {
+        if (!inputReady) return
+        val newest = if (keepNewestReport) metadataQueue.removeLastOrNull() else null
+        val frames = metadataQueue.toList()
+        metadataQueue.clear()
+        newest?.let { metadataQueue.addLast(it) }
+        if (frames.isEmpty() && lastSentPads.isEmpty()) return
+        send(frames, lastSentPads)
+    }
+
+    private fun send(frames: List<FrameMetadata>, pads: Map<Int, GamepadState>) {
+        val start = StreamClock.nowMs()
+        sendBinary(input, encoder.packet(frames, pads))
+        val end = StreamClock.nowMs()
+        packetsSent++
+        if (pads.isNotEmpty()) lastPadSendMs = end
+        inputStats.sends++
+        inputStats.sendMsTotal += end - start
+    }
+
+    private val heartbeat = object : Runnable {
+        override fun run() {
+            if (closed) return
+            if (pendingPads == null && lastSentPads.isNotEmpty() && StreamClock.nowMs() - lastPadSendMs >= HEARTBEAT_MS) {
+                sendState(keepNewestReport = true)
+            }
+            inputHandler.postDelayed(this, 10)
+        }
     }
 
     fun requestKeyframe(ifr: Boolean = false) {
@@ -468,6 +500,8 @@ class StreamClient(
                 .put("supportsCustomResolution", true),
         )
         inputReady = true
+        inputHandler.post { sendPending() } // anything that arrived before setup finished
+        inputHandler.post(heartbeat)
         listener.onChannelsReady()
     }
 
@@ -524,10 +558,15 @@ class StreamClient(
 
     // ---------------------------------------------------------------- lifecycle
 
+    /** Main thread. */
     fun close() {
         if (closed) return
         closed = true
         inputReady = false
+        // Stop the input thread before the channels it sends on are disposed.
+        inputHandler.removeCallbacksAndMessages(null)
+        inputThread.quitSafely()
+        runCatching { inputThread.join(500) }
         runCatching { videoSink?.let { videoTrack?.removeSink(it) } }
         runCatching { pc.close() }
         for (dc in listOf(chat, control, input, message)) runCatching {
@@ -559,6 +598,8 @@ class StreamClient(
         private const val VIDEO_SYNC_GROUP = "rmx-video"
         /** Greenlight repeats controller state at least this often. */
         private const val HEARTBEAT_MS = 33.0
+        /** Minimum spacing of stick/trigger-only updates; button changes are never delayed. */
+        private const val AXIS_MIN_INTERVAL_MS = 2.0
         private val SSRC_MSID = Regex("^a=ssrc:\\d+ msid:")
         /** Fixed key the web client sends in authorizationRequest. */
         private const val ACCESS_KEY = "4BDB3609-C1F1-4195-9B37-FEFF45DA8B8E"

@@ -1,6 +1,5 @@
 package io.github.guitar24t.rmx.stream
 
-import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
@@ -15,7 +14,8 @@ import kotlin.math.roundToInt
 class InputEncoder {
     private var sequence = 0
 
-    private fun now(): Double = SystemClock.elapsedRealtimeNanos() / 1_000_000.0
+    // Same clock as the frame report times, as Greenlight uses performance.now() throughout.
+    private fun now(): Double = StreamClock.nowMs()
 
     private fun header(buf: ByteBuffer, type: Int, seq: Int) {
         buf.putShort(type.toShort())

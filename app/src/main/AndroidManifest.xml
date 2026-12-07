@@ -13,9 +13,16 @@
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!--
+        appCategory="game": on SHIELD, NVIDIA's control-panel service adds newly installed games
+        to the game-mode (HDMI ALLM) app list, so the TV switches to game mode while RMX is in
+        front, and the system flags RMX as a gaming app for audio. Only on a fresh install, not
+        an update.
+    -->
     <application
         android:name=".RmxApp"
         android:allowBackup="false"
+        android:appCategory="game"
         android:banner="@drawable/banner"
         android:icon="@drawable/ic_launcher"
         android:label="@string/app_name"

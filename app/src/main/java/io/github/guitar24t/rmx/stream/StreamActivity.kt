@@ -115,6 +115,10 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         super.onCreate(savedInstanceState)
         prefs = StreamPrefs(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // No text input here: without this the window is an IME target, and ViewRootImpl hands
+        // every key and joystick event to the keyboard app (Gboard) and waits for it before we
+        // see it.
+        window.addFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -316,7 +320,6 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         // Controllers that already sent input; others are announced on their first event.
         for (index in tracker.connectedIndices.distinct()) client?.announceGamepad(index, true)
         sendPads()
-        handler.post(inputHeartbeat)
         startVideoWatchdog()
     }
 
@@ -344,7 +347,6 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     }
 
     private suspend fun restartSession() {
-        handler.removeCallbacks(inputHeartbeat)
         keepaliveJob?.cancel()
         channelsReady = false
         client?.close()
@@ -404,14 +406,6 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         if (hasFocus) requestUnbufferedInput()
     }
 
-    /** Repeats the controller state when idle (changes themselves are sent as they happen). */
-    private val inputHeartbeat = object : Runnable {
-        override fun run() {
-            client?.inputHeartbeat()
-            handler.postDelayed(this, 10)
-        }
-    }
-
     /** Input is event-driven: every controller change goes out right away (see StreamClient's queue). */
     private fun sendPads() {
         val c = client ?: return
@@ -437,7 +431,10 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         }
         val fromPad = GamepadState.isGamepad(event.device)
         if (fromPad) keyDispatch.add(SystemClock.uptimeMillis() - event.eventTime, false)
-        if (event.repeatCount == 0) Log.d(TAG, "key ${KeyEvent.keyCodeToString(event.keyCode)} action=${event.action} dev=${event.deviceId} '${event.device?.name}' pad=$fromPad")
+        // Logged after the event is handled (and sent), not before.
+        if (event.repeatCount == 0) handler.post {
+            Log.d(TAG, "key ${KeyEvent.keyCodeToString(event.keyCode)} action=${event.action} dev=${event.deviceId} '${event.device?.name}' pad=$fromPad")
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (!fromPad) {
                 if (event.action == KeyEvent.ACTION_UP) showMenu()
@@ -557,6 +554,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
                 val target = direct
                 val extras = listOfNotNull(
                     if (target != null) "render: direct · ${target.buffer.describe()}" else "render: WebRTC GL renderer",
+                    target?.describeDisplay(),
                     c?.let { "input: ${it.inputStats.describe()}" },
                     dispatchSummary,
                 )
@@ -623,7 +621,6 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     }
 
     private fun teardown() {
-        handler.removeCallbacks(inputHeartbeat)
         keepaliveJob?.cancel()
         channelsReady = false
         client?.close()

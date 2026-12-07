@@ -15,15 +15,23 @@ Everything after that is native:
   `OMX.Nvidia.h264.decode`, and RMX advertises H.264 High and Main profiles. Stock libwebrtc
   offers only Constrained Baseline on Tegra.
 - **Rendering:** MediaCodec decodes straight onto the `SurfaceView` (as Moonlight does), and
-  each frame is shown at the next display refresh. libwebrtc's own path (decode into a texture,
-  then a GL thread draws it) is kept as the "WebRTC renderer" setting, for comparison. While
-  streaming, the TV output switches to exactly 60 Hz at its current resolution.
+  each frame is released for the next display refresh. When newer frames are already decoded,
+  or the display is holding the decoder's buffers after a stall, older frames are skipped so a
+  backlog can't build up. libwebrtc's own path (decode into a texture, then a GL thread draws
+  it) is kept as the "WebRTC renderer" setting, for comparison. While streaming, the TV output
+  switches to exactly 60 Hz at its current resolution.
 - **Input:** read straight from Android's gamepad events without the usual per-refresh batching
-  of stick and trigger motion. Every change is sent the moment it happens, together with the
-  per-frame telemetry the console expects.
+  of stick and trigger motion, and without the keyboard app (IME) in the path. Every button
+  change is sent the moment it happens from a dedicated thread, together with the per-frame
+  telemetry the console expects; stick-only updates at most every 2 ms.
 - **Latency:** decoders are configured real-time (`KEY_LOW_LATENCY` where supported,
-  `KEY_PRIORITY` 0), and the stream window asks the TV for game mode (HDMI ALLM) where the
-  output supports it.
+  `KEY_PRIORITY` 0).
+- **TV game mode:** RMX declares `android:appCategory="game"`. On SHIELD, NVIDIA's system adds
+  newly installed games to its game-mode list (`settings get system allm_enable_apps`) and
+  switches the TV to game mode (HDMI ALLM) while they're in front. Android's own API reports
+  ALLM as unsupported there, so this list is the only way in. It happens on a fresh install
+  only; for an existing install, append `io.github.guitar24t.rmx` to that setting with
+  `adb shell settings put system allm_enable_apps "<current list>,io.github.guitar24t.rmx"`.
 
 ### Buffering
 
@@ -46,14 +54,17 @@ Both modes show the measured jitter in the stats overlay. Over wired Ethernet wi
 round trip and no loss, arrival jitter still measured 12–17 ms p95. It comes from the console,
 not the network, so Auto settles around 12–17 ms there.
 
-Measured on a SHIELD TV (2019) over Ethernet: Remote Play sends 2560×1440 at 60 fps in H.264
-Main profile at about 26 Mb/s. Decode takes about 1.5 ms (direct path), frame assembly in
-libwebrtc about 5 ms, and network round trip is 1–4 ms. Controller stick events reach RMX about
-3–4 ms after the kernel sees them. Any accessibility service that filters key events (button
-remappers) adds several ms to every button press.
+Measured on a SHIELD TV (2019) over Ethernet: Remote Play sends 2560×1440 at 59.94 fps in
+H.264 Main profile at about 26 Mb/s. A frame is decoded about 3 ms after it's complete
+(MediaCodec hands it back after ~1.5 ms; the buffer is ready ~3 ms after release), frame
+assembly in libwebrtc takes about 5 ms, and the network round trip is 1–4 ms. Controller stick
+events reach RMX about 2–3 ms after the kernel sees them, and buttons about 6 ms. Accessibility
+services that filter key events (button remappers) add about 2 ms to each button press, with
+occasional presses of 10–17 ms.
 
-The SHIELD doesn't report HDMI ALLM support, so set the TV's picture mode to Game yourself.
-That's usually the biggest latency saving left.
+The largest remaining delay is the SHIELD's display path. With its HDMI output set to HDR
+(Rec.2020, 10-bit YUV 4:2:0), every SDR frame is GPU-composited, and a released frame reached
+the screen a median 34 ms later (p90 73 ms), per `dumpsys SurfaceFlinger --latency`.
 
 ## Controls
 

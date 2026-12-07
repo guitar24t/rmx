@@ -46,6 +46,32 @@ class DirectVideoTarget(
         firstFrameSent = true
         onFirstFrame()
     }
+
+    /** Frames decoded but not shown: a newer one was already waiting, or the display was backed up. */
+    @Volatile var skippedStale = 0L
+        internal set
+    @Volatile var skippedBacklog = 0L
+        internal set
+
+    // Release → rendered, from MediaCodec's OnFrameRenderedListener (may arrive batched; for
+    // display only, never for control).
+    private val displayMs = DoubleArray(240)
+    private var displayCount = 0
+    private var displayNext = 0
+
+    @Synchronized internal fun recordDisplay(ms: Double) {
+        displayMs[displayNext] = ms
+        displayNext = (displayNext + 1) % displayMs.size
+        if (displayCount < displayMs.size) displayCount++
+    }
+
+    @Synchronized fun describeDisplay(): String {
+        val skipped = "skipped stale $skippedStale · backlog $skippedBacklog"
+        if (displayCount == 0) return "display: no render reports yet · $skipped"
+        val sorted = displayMs.copyOf(displayCount).also { it.sort() }
+        fun pct(p: Double) = sorted[((displayCount - 1) * p).toInt()]
+        return "display: release→shown p50 %.0f p95 %.0f max %.0f ms · %s".format(pct(0.5), pct(0.95), sorted[displayCount - 1], skipped)
+    }
 }
 
 /**
@@ -54,8 +80,15 @@ class DirectVideoTarget(
  * libwebrtc's own path decodes into a SurfaceTexture, then a GL thread draws that texture into
  * the SurfaceView: extra thread hops, a GPU pass and often another display refresh of delay.
  * Here MediaCodec renders into the SurfaceView itself, and each frame is released with a
- * display timestamp of "now" (or [PlayoutBuffer]'s deadline). Per MediaCodec's contract that
- * shows it at the next refresh, and if two frames land on the same refresh the newer one wins.
+ * display timestamp of "now" (or [PlayoutBuffer]'s deadline); if two frames land on the same
+ * refresh the newer one wins.
+ *
+ * Nothing downstream drops frames on the SHIELD (SurfaceFlinger back-pressure is disabled), and
+ * the 59.94 fps stream on a 60 Hz display drains a backlog by only ~1 ms/s. After a stall,
+ * frames queued for the display held the decoder's output buffers, and latency stayed ~70 ms
+ * higher for over a minute. So, as Moonlight does: when newer outputs are already waiting only
+ * the newest is shown, and when a frame leaves the decoder more than [BACKLOG_MS] after it went
+ * in (the display is holding buffers), it isn't shown (at most [MAX_BACKLOG_SKIPS] in a row).
  *
  * libwebrtc still does packet reassembly, loss recovery and stats. It gets a 2×2 placeholder
  * per decoded frame so frame counts and decode times stay accurate; nothing renders it.
@@ -74,6 +107,8 @@ class DirectVideoDecoder private constructor(
     private var codec: MediaCodec? = null
     @Volatile private var activeCodec: MediaCodec? = null
     private var outputThread: Thread? = null
+    private var renderThread: android.os.HandlerThread? = null
+    private val releasedAt = ConcurrentHashMap<Long, Long>() // PTS µs → release call, ns
     private var width = 0
     private var height = 0
     private var keyFrameRequired = true
@@ -147,6 +182,10 @@ class DirectVideoDecoder private constructor(
             format.setInteger(MediaFormat.KEY_PRIORITY, 0) // real-time
             Log.i(TAG, "configuring $codecName → screen surface: $format")
             c.configure(format, target.surface, null, 0)
+            val rt = renderThread ?: android.os.HandlerThread("RmxRenderReports").apply { start() }.also { renderThread = it }
+            c.setOnFrameRenderedListener({ _, ptsUs, renderedNs ->
+                releasedAt.remove(ptsUs)?.let { target.recordDisplay((renderedNs - it) / 1_000_000.0) }
+            }, android.os.Handler(rt.looper))
             c.start()
             codec = c
             activeCodec = c
@@ -165,46 +204,69 @@ class DirectVideoDecoder private constructor(
     private fun outputLoop(c: MediaCodec) {
         runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
         val info = MediaCodec.BufferInfo()
-        while (activeCodec === c) {
-            val index = try {
-                c.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
-            } catch (e: Exception) {
-                if (activeCodec === c) Log.e(TAG, "output failed", e)
-                return
+        val newer = MediaCodec.BufferInfo()
+        var backlogSkips = 0
+        try {
+            while (activeCodec === c) {
+                var index = c.dequeueOutputBuffer(info, OUTPUT_TIMEOUT_US)
+                if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) onFormat(c.outputFormat)
+                if (index < 0) continue
+                // Newer outputs already decoded? Only the newest is worth showing.
+                while (true) {
+                    val n = c.dequeueOutputBuffer(newer, 0)
+                    if (n == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) { onFormat(c.outputFormat); continue }
+                    if (n < 0) break
+                    finish(c, index, info, Skip.STALE)
+                    index = n
+                    info.set(newer.offset, newer.size, newer.presentationTimeUs, newer.flags)
+                }
+                val mode = if (backlogSkips < MAX_BACKLOG_SKIPS) Skip.IF_BACKLOGGED else Skip.NEVER
+                backlogSkips = if (finish(c, index, info, mode)) 0 else backlogSkips + 1
             }
-            when {
-                index >= 0 -> show(c, index, info)
-                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> onFormat(c.outputFormat)
-            }
+        } catch (e: Exception) {
+            if (activeCodec === c) Log.e(TAG, "output failed", e)
         }
     }
 
-    private fun show(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+    private enum class Skip { NEVER, IF_BACKLOGGED, STALE }
+
+    /** Shows (or skips) one decoded output; returns true if it was sent to the display. */
+    private fun finish(c: MediaCodec, index: Int, info: MediaCodec.BufferInfo, skip: Skip): Boolean {
         val decoded = StreamClock.nowMs()
         val captureTimeNs = info.presentationTimeUs * 1000
         val sendMs = captureTimeNs / 1_000_000.0
         val p = pending.remove(info.presentationTimeUs)
-        val showAt = target.buffer.schedule(sendMs, p?.arrivalMs ?: decoded, decoded)
-        val nowNs = System.nanoTime()
-        val showAtNs = max(nowNs, (showAt * 1_000_000).toLong())
-        try {
-            c.releaseOutputBuffer(index, showAtNs)
-        } catch (e: Exception) {
-            if (activeCodec === c) Log.w(TAG, "couldn't render frame: ${e.message}")
-            return
-        }
-        target.frameShown()
-
         val submitted = p?.submittedMs ?: decoded
-        val rtp = (captureTimeNs / 1_000_000L * 90L) and 0xFFFFFFFFL
-        onFrame?.invoke(FrameMetadata(rtp, p?.arrivalMs ?: decoded, submitted, decoded, showAtNs / 1_000_000.0))
+        val showAt = target.buffer.schedule(sendMs, p?.arrivalMs ?: decoded, decoded)
+        val show = when (skip) {
+            Skip.STALE -> false
+            Skip.IF_BACKLOGGED -> decoded - submitted <= BACKLOG_MS
+            Skip.NEVER -> true
+        }
+        if (show) {
+            val nowNs = System.nanoTime()
+            val showAtNs = max(nowNs, (showAt * 1_000_000).toLong())
+            releasedAt[info.presentationTimeUs] = nowNs
+            if (releasedAt.size > 120) releasedAt.clear() // render reports that never came
+            c.releaseOutputBuffer(index, showAtNs)
+            target.frameShown()
+            val rtp = (captureTimeNs / 1_000_000L * 90L) and 0xFFFFFFFFL
+            onFrame?.invoke(FrameMetadata(rtp, p?.arrivalMs ?: decoded, submitted, decoded, showAtNs / 1_000_000.0))
+        } else {
+            c.releaseOutputBuffer(index, false)
+            if (skip == Skip.STALE) target.skippedStale++ else target.skippedBacklog++
+        }
 
-        val cb = callback ?: return
-        val buf = placeholder ?: return
+        // libwebrtc's bookkeeping and stats count every decoded frame, shown or not. Not after
+        // release() has begun: the native side may be going away.
+        if (activeCodec !== c) return show
+        val cb = callback ?: return show
+        val buf = placeholder ?: return show
         buf.retain()
         val frame = VideoFrame(buf, 0, captureTimeNs)
         cb.onDecodedFrame(frame, (decoded - submitted).roundToInt(), null)
         frame.release()
+        return show
     }
 
     private fun onFormat(f: MediaFormat) {
@@ -216,22 +278,32 @@ class DirectVideoDecoder private constructor(
         target.size(w, h)
     }
 
-    private fun stopCodec() {
-        val c = codec ?: return
+    /** Returns false if the output thread didn't stop in time (it may still touch [placeholder]). */
+    private fun stopCodec(): Boolean {
+        val c = codec ?: return true
         activeCodec = null
         codec = null
-        outputThread?.join(1_000)
+        val thread = outputThread
+        thread?.join(2_000)
+        val stopped = thread?.isAlive != true
         outputThread = null
         runCatching { c.stop() }
         runCatching { c.release() }
         pending.clear()
+        releasedAt.clear()
+        return stopped
     }
 
     override fun release(): VideoCodecStatus {
-        stopCodec()
-        placeholder?.release()
+        if (stopCodec()) {
+            placeholder?.release()
+            callback = null
+        } else {
+            Log.w(TAG, "output thread still running at release; leaving its placeholder alive")
+        }
         placeholder = null
-        callback = null
+        renderThread?.quitSafely()
+        renderThread = null
         return VideoCodecStatus.OK
     }
 
@@ -243,6 +315,9 @@ class DirectVideoDecoder private constructor(
         private const val TAG = "RmxDirect"
         private const val INPUT_TIMEOUT_US = 200_000L
         private const val OUTPUT_TIMEOUT_US = 50_000L
+        /** Normal is ~2 ms; this much means the display is holding the decoder's output buffers. */
+        private const val BACKLOG_MS = 25.0
+        private const val MAX_BACKLOG_SKIPS = 2
         private const val CROP_LEFT = "crop-left"
         private const val CROP_RIGHT = "crop-right"
         private const val CROP_TOP = "crop-top"
