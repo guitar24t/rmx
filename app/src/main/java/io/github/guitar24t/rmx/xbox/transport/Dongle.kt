@@ -211,8 +211,16 @@ class Dongle(
 
         // If the adapter was unplugged, the clients can't be told to power off, and waiting for
         // them to disconnect would only take PWR_OFF_TIMEOUT_MS.
-        if (state == State.READY && !usbFailed.get() && !powerOffClients()) {
-            Log.d(TAG, "stop: power off failed")
+        if (state == State.READY && !usbFailed.get()) {
+            if (!powerOffClients()) Log.d(TAG, "stop: power off failed")
+            // Radio off while RMX isn't using the adapter: no beacon for controllers to find, LED
+            // off. Needs the command endpoint, so before input stops.
+            try {
+                radio.setLedMode(LED_OFF)
+                radio.suspendRadio()
+            } catch (e: Exception) {
+                Log.w(TAG, "stop: suspending the radio failed: ${e.message}")
+            }
         }
 
         // stop the producers of events, let pending events (which can arm the handshake check)

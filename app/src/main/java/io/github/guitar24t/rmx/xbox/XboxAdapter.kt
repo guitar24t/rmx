@@ -30,8 +30,14 @@ object XboxAdapter {
 
     private class Running(val device: UsbDevice, val link: AndroidUsbLink, val dongle: Dongle, val bus: GipBus)
 
+    /** How long RMX may be out of sight before its controllers are powered off and the radio stops. */
+    private const val IDLE_GRACE_MS = 10_000L
+
     private lateinit var app: Context
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "RmxXboxAdapter") }
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    @Volatile private var inForeground = true
+    private val idleStop = Runnable { stop("paused while RMX isn't open") }
     @Volatile private var running: Running? = null
     @Volatile private var starting = false
 
@@ -49,10 +55,31 @@ object XboxAdapter {
         scan()
     }
 
+    /**
+     * RMX came on screen: cancel a pending idle stop and (re)start the adapter. A restarted
+     * adapter needs about 2 s; controllers reconnect when their guide button is pressed.
+     */
+    fun onAppForeground() {
+        inForeground = true
+        main.removeCallbacks(idleStop)
+        scan()
+    }
+
+    /**
+     * RMX left the screen (Home, another app, TV standby): after [IDLE_GRACE_MS] power off the
+     * controllers and stop the radio, so they don't stay on, draining their batteries, for an
+     * app nobody is using. Android may keep RMX's process alive for a long time.
+     */
+    fun onAppBackground() {
+        inForeground = false
+        main.removeCallbacks(idleStop)
+        main.postDelayed(idleStop, IDLE_GRACE_MS)
+    }
+
     /** Looks for an adapter and starts it (asking for USB access first if needed). */
     @Synchronized
     fun scan() {
-        if (running != null || starting) return
+        if (running != null || starting || !inForeground) return
         val usb = app.getSystemService(Context.USB_SERVICE) as UsbManager
         val device = usb.deviceList.values.firstOrNull { it.vendorId == VENDOR && it.productId in PRODUCTS }
         if (device == null) {
@@ -106,6 +133,8 @@ object XboxAdapter {
                 XboxPads.control = bus
                 status("ready")
                 Log.i(TAG, "adapter %04x running".format(device.productId))
+                // RMX left the screen while this was starting: the idle stop found nothing to stop.
+                if (!inForeground) main.post { if (!inForeground) stop("paused while RMX isn't open") }
             } catch (t: Throwable) {
                 Log.e(TAG, "adapter start failed", t)
                 status("error: ${t.message}")

@@ -37,6 +37,7 @@ class RmxApp : Application() {
         // Its controllers drive RMX's screens only while RMX is in front.
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             private var resumed = 0
+            private var started = 0
             override fun onActivityResumed(activity: android.app.Activity) {
                 resumed++
                 io.github.guitar24t.rmx.xbox.XboxNavigator.enabled = true
@@ -46,8 +47,13 @@ class RmxApp : Application() {
                 io.github.guitar24t.rmx.xbox.XboxNavigator.enabled = resumed > 0
             }
             override fun onActivityCreated(activity: android.app.Activity, state: android.os.Bundle?) {}
-            override fun onActivityStarted(activity: android.app.Activity) {}
-            override fun onActivityStopped(activity: android.app.Activity) {}
+            override fun onActivityStarted(activity: android.app.Activity) {
+                if (started++ == 0) io.github.guitar24t.rmx.xbox.XboxAdapter.onAppForeground()
+            }
+            override fun onActivityStopped(activity: android.app.Activity) {
+                started = maxOf(0, started - 1)
+                if (started == 0) io.github.guitar24t.rmx.xbox.XboxAdapter.onAppBackground()
+            }
             override fun onActivitySaveInstanceState(activity: android.app.Activity, state: android.os.Bundle) {}
             override fun onActivityDestroyed(activity: android.app.Activity) {}
         })

@@ -287,6 +287,17 @@ internal class Mt76Radio(private val usb: UsbLink) {
         sendCommand(msg, MT_CMD_WOW_FEATURE)
     }
 
+    /**
+     * Turns the radio off (no beacon, so controllers can't reconnect) with wake-on-wireless armed,
+     * as before a USB suspend. A later start resets the firmware and initializes everything again.
+     */
+    fun suspendRadio() {
+        writeRegister(MT_MAC_SYS_CTRL, 0)
+        setWowEnable(true)
+        setWowTraffic(WOW_TO_HOST)
+        Log.d(TAG, "suspendRadio: suspended")
+    }
+
     private fun setWowTraffic(traffic: Int) {
         val msg = allocMessage(4 + 1)
         msg.putLe32(WOW_TRAFFIC)
@@ -871,6 +882,7 @@ internal class Mt76Radio(private val usb: UsbLink) {
         private const val WOW_ENABLE = 0x01
         private const val WOW_TRAFFIC = 0x03
         private const val WOW_TO_FIRMWARE = 0x00
+        private const val WOW_TO_HOST = 0x01
 
         private val BROADCAST_ADDR = bytesOf(0xff, 0xff, 0xff, 0xff, 0xff, 0xff)
 
