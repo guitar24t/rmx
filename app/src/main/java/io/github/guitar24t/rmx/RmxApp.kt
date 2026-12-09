@@ -32,6 +32,25 @@ class RmxApp : Application() {
         super.onCreate()
         instance = this
         tokens = TokenStore(this)
+        // Xbox Wireless Adapter driver: starts if an adapter is plugged in (and permitted).
+        io.github.guitar24t.rmx.xbox.XboxAdapter.init(this)
+        // Its controllers drive RMX's screens only while RMX is in front.
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            private var resumed = 0
+            override fun onActivityResumed(activity: android.app.Activity) {
+                resumed++
+                io.github.guitar24t.rmx.xbox.XboxNavigator.enabled = true
+            }
+            override fun onActivityPaused(activity: android.app.Activity) {
+                resumed = maxOf(0, resumed - 1)
+                io.github.guitar24t.rmx.xbox.XboxNavigator.enabled = resumed > 0
+            }
+            override fun onActivityCreated(activity: android.app.Activity, state: android.os.Bundle?) {}
+            override fun onActivityStarted(activity: android.app.Activity) {}
+            override fun onActivityStopped(activity: android.app.Activity) {}
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, state: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
     }
 
     /** libwebrtc's one-time global init; cheap after the first call. */

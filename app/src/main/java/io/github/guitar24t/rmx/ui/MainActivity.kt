@@ -17,6 +17,8 @@ import io.github.guitar24t.rmx.stream.StreamActivity
 import io.github.guitar24t.rmx.stream.StreamPrefs
 import io.github.guitar24t.rmx.stream.TvMode
 import io.github.guitar24t.rmx.stream.VideoPath
+import io.github.guitar24t.rmx.xbox.XboxAdapter
+import io.github.guitar24t.rmx.xbox.XboxPads
 import io.github.guitar24t.rmx.xhome.StreamResolution
 import android.app.AlertDialog
 import io.github.guitar24t.rmx.xhome.Console
@@ -30,6 +32,29 @@ class MainActivity : ComponentActivity() {
     private lateinit var status: android.widget.TextView
     private lateinit var consoleList: LinearLayout
     private var silentAttempted = false
+    private lateinit var xboxStatus: android.widget.TextView
+    private lateinit var xboxPair: android.widget.Button
+    private val xboxTick = object : Runnable {
+        override fun run() {
+            val n = XboxPads.connectedCount
+            xboxStatus.text = "Xbox adapter: ${XboxPads.status}" + if (n > 0) " · $n controller${if (n == 1) "" else "s"}" else ""
+            xboxPair.text = if (XboxAdapter.isPairing) "Stop pairing" else "Pair controller"
+            xboxPair.isEnabled = XboxAdapter.isRunning
+            xboxStatus.postDelayed(this, 1_000)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        XboxAdapter.scan()
+        xboxStatus.removeCallbacks(xboxTick)
+        xboxStatus.post(xboxTick)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        xboxStatus.removeCallbacks(xboxTick)
+    }
 
     /** A restart waiting on a sign-in refresh (the console-control token wasn't captured yet). */
     private var pendingRestart: Pair<String, String>? = null
@@ -48,6 +73,10 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            XboxAdapter.scan() // USB access was just granted through the "open RMX?" prompt
+            return
+        }
         if (intent.action == ACTION_RESTART) {
             val id = intent.getStringExtra(EXTRA_SERVER_ID) ?: return
             restartConsole(id, intent.getStringExtra(EXTRA_NAME) ?: "Xbox")
@@ -175,7 +204,15 @@ class MainActivity : ComponentActivity() {
         root.addWithMargin(settings, bottom = dp(16))
         val videoSettings = row()
         for (b in listOf(pathButton, bufferButton)) videoSettings.addWithMargin(b, end = dp(16))
-        root.addWithMargin(videoSettings, bottom = dp(24))
+        root.addWithMargin(videoSettings, bottom = dp(16))
+
+        // Xbox Wireless Adapter (RMX's own driver; controllers work inside RMX).
+        val xboxRow = row()
+        xboxStatus = label("", 16f, muted = true)
+        xboxPair = tvButton("") { XboxAdapter.setPairing(!XboxAdapter.isPairing) }
+        xboxRow.addWithMargin(xboxPair, end = dp(16))
+        xboxRow.addWithMargin(xboxStatus)
+        root.addWithMargin(xboxRow, bottom = dp(24))
 
         status = label("", 18f, muted = true)
         root.addWithMargin(status, bottom = dp(16))

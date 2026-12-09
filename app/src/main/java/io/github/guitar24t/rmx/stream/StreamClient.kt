@@ -328,7 +328,12 @@ class StreamClient(
     }
 
     /** Decoder thread: one frame was decoded and released for display. */
+    /** [StreamClock] time of the last decoded video frame; 0 until the first one. */
+    @Volatile var lastFrameAtMs = 0.0
+        private set
+
     private fun onFrameMetadata(m: FrameMetadata) {
+        lastFrameAtMs = StreamClock.nowMs()
         inputHandler.post {
             metadataQueue.addLast(m)
             while (metadataQueue.size > 30) metadataQueue.removeFirst()

@@ -31,6 +31,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import io.github.guitar24t.rmx.RmxApp
 import io.github.guitar24t.rmx.util.DisplayModes
+import io.github.guitar24t.rmx.xbox.XboxNavigator
+import io.github.guitar24t.rmx.xbox.XboxPadListener
+import io.github.guitar24t.rmx.xbox.XboxPads
 import io.github.guitar24t.rmx.xhome.HttpException
 import io.github.guitar24t.rmx.xhome.XHomeSession
 import kotlinx.coroutines.CancellationException
@@ -71,7 +74,8 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     private val statsFormatter = StatsFormatter()
     private val tracker = GamepadTracker(
         onAttach = { index, deviceId ->
-            Log.i(TAG, "controller '${InputDevice.getDevice(deviceId)?.name}' → gamepad $index")
+            val name = if (GamepadTracker.externalPadId(deviceId) != null) "Xbox Wireless Adapter controller" else InputDevice.getDevice(deviceId)?.name
+            Log.i(TAG, "controller '$name' → gamepad $index")
             if (channelsReady) client?.announceGamepad(index, true)
         },
         onChange = { _, _ -> sendPads() },
@@ -107,6 +111,8 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     private var idleWarned = false
     private var firstFrameSeen = false
     private var restartsLeft = 1
+    private var stallRestartsLeft = MAX_STALL_RESTARTS
+    private var stallNoticed = false
     private var ended = false
     private var menu: AlertDialog? = null
     private val consoleName by lazy { intent.getStringExtra(EXTRA_NAME) ?: "Xbox" }
@@ -182,7 +188,9 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         requestUnbufferedInput()
 
         (getSystemService(Context.INPUT_SERVICE) as InputManager).registerInputDeviceListener(this, handler)
+        XboxPads.listener = xboxPads
         handler.post(statsTick)
+        handler.post(stallCheck)
         lifecycleScope.launch { runSession() }
     }
 
@@ -311,7 +319,11 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
 
     override fun onPeerState(state: PeerConnection.PeerConnectionState) = runOnUiThread {
         when (state) {
-            PeerConnection.PeerConnectionState.CONNECTED -> status("Connected. Waiting for video…")
+            // After a brief interruption video is usually already back: don't put up a
+            // "waiting" message that nothing would clear (only a stream's first frame did).
+            PeerConnection.PeerConnectionState.CONNECTED ->
+                if (!firstFrameSeen) status("Connected. Waiting for video…")
+                else if (!stallNoticed) statusView.visibility = View.GONE
             PeerConnection.PeerConnectionState.DISCONNECTED -> status("Connection interrupted…")
             PeerConnection.PeerConnectionState.FAILED -> end("Lost the connection to $consoleName.")
             PeerConnection.PeerConnectionState.CLOSED -> end("$consoleName closed the stream.")
@@ -351,9 +363,55 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         }
     }
 
+    /**
+     * Video that stops mid-stream. Short stalls happen in normal use and recover by themselves, so
+     * nothing happens for [STALL_NOTICE_MS]; then RMX says so and asks for a keyframe (often how
+     * a stream resumes anyway). Only after [STALL_RESTART_MS] without a single frame is the stream
+     * considered stuck and the session restarted (at most [MAX_STALL_RESTARTS] times); if video
+     * still doesn't come back, the no-video watchdog ends the stream with its message.
+     */
+    private val stallCheck = object : Runnable {
+        override fun run() {
+            handler.postDelayed(this, 1_000)
+            val c = client ?: return
+            val last = c.lastFrameAtMs
+            if (ended || !channelsReady || last == 0.0) return
+            // Frames are flowing in this session (after a restart, too, on either video path).
+            if (!firstFrameSeen) {
+                firstFrameSeen = true
+                statusView.visibility = View.GONE
+            }
+            val idle = StreamClock.nowMs() - last
+            when {
+                idle >= STALL_RESTART_MS -> {
+                    Log.w(TAG, "no video for %.0f s".format(idle / 1000))
+                    if (stallRestartsLeft-- > 0) {
+                        status("Video from $consoleName stopped. Restarting the stream…")
+                        stallNoticed = false
+                        lifecycleScope.launch { restartSession() }
+                    } else {
+                        end("$consoleName stopped sending video.\nGo back and use Restart next to the console, then try again.")
+                    }
+                }
+                idle >= STALL_NOTICE_MS && !stallNoticed -> {
+                    stallNoticed = true
+                    Log.w(TAG, "video stalled for %.0f s; requesting a keyframe".format(idle / 1000))
+                    status("Video paused, waiting for $consoleName…")
+                    c.requestKeyframe(ifr = true)
+                }
+                idle < STALL_NOTICE_MS && stallNoticed -> {
+                    stallNoticed = false
+                    Log.i(TAG, "video resumed")
+                    statusView.visibility = View.GONE
+                }
+            }
+        }
+    }
+
     private suspend fun restartSession() {
         keepaliveJob?.cancel()
         channelsReady = false
+        firstFrameSeen = false // the new session's no-video watchdog must look for its own frames
         client?.close()
         client = null
         val old = session
@@ -488,8 +546,40 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
 
     override fun onInputDeviceChanged(deviceId: Int) {}
 
+    /** Adapter controllers currently driving a dialog instead of the stream (UI thread). */
+    private val navigatingPads = HashSet<Int>()
+
+    /** Controllers on the Xbox Wireless Adapter (RMX's own driver); events arrive on its thread. */
+    private val xboxPads = object : XboxPadListener {
+        override fun onPadConnected(padId: Int, name: String) = runOnUiThread {
+            tracker.indexFor(GamepadTracker.externalDeviceId(padId))
+        }
+
+        override fun onPadState(padId: Int, state: GamepadState) = runOnUiThread {
+            // A dialog over the stream (RMX's menu, a console prompt) or the end screen has
+            // focus: the controller drives it like a remote instead of the console.
+            if (ended || !hasWindowFocus()) {
+                navigatingPads += padId
+                XboxNavigator.onPadState(padId, state)
+                return@runOnUiThread
+            }
+            if (navigatingPads.remove(padId)) XboxNavigator.release(padId)
+            tracker.externalState(padId, state)
+            if (state.buttons and MENU_COMBO == MENU_COMBO) showMenu()
+        }
+
+        override fun onPadDisconnected(padId: Int) = runOnUiThread {
+            tracker.forget(GamepadTracker.externalDeviceId(padId))?.let { client?.announceGamepad(it, false) }
+        }
+    }
+
     private fun rumble(r: Rumble) {
-        val device = tracker.deviceFor(r.gamepadIndex)?.let(InputDevice::getDevice) ?: return
+        val deviceId = tracker.deviceFor(r.gamepadIndex) ?: return
+        GamepadTracker.externalPadId(deviceId)?.let { padId ->
+            XboxPads.control?.rumble(padId, r.leftMotor, r.rightMotor, r.leftTrigger, r.rightTrigger, r.durationMs)
+            return
+        }
+        val device = InputDevice.getDevice(deviceId) ?: return
         val vibrator: Vibrator = if (Build.VERSION.SDK_INT >= 31) device.vibratorManager.defaultVibrator
         else @Suppress("DEPRECATION") device.vibrator
         if (!vibrator.hasVibrator()) return
@@ -649,6 +739,7 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
     }
 
     override fun onDestroy() {
+        if (XboxPads.listener === xboxPads) XboxPads.listener = null
         handler.removeCallbacksAndMessages(null)
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(this)
         teardown()
@@ -662,6 +753,9 @@ class StreamActivity : ComponentActivity(), StreamClient.Listener, InputManager.
         const val EXTRA_SERVER_ID = "serverId"
         const val EXTRA_NAME = "name"
         private const val MENU_HOLD_MS = 800L
+        private const val STALL_NOTICE_MS = 8_000.0
+        private const val STALL_RESTART_MS = 20_000.0
+        private const val MAX_STALL_RESTARTS = 2
         private const val MENU_COMBO = GamepadState.LEFT_SHOULDER or GamepadState.RIGHT_SHOULDER or
             GamepadState.VIEW or GamepadState.MENU
 

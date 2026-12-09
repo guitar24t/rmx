@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+package io.github.guitar24t.rmx.xbox
+
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Build
+import android.util.Log
+import androidx.core.content.ContextCompat
+import io.github.guitar24t.rmx.RmxApp
+import io.github.guitar24t.rmx.xbox.firmware.DongleFirmware
+import io.github.guitar24t.rmx.xbox.gip.GipBus
+import io.github.guitar24t.rmx.xbox.transport.Dongle
+import java.util.concurrent.Executors
+
+/**
+ * Runs RMX's Xbox Wireless Adapter driver for the whole app: finds the adapter, asks for USB
+ * access, downloads its firmware from Microsoft (cached), and starts the radio and the
+ * controller protocol. Controllers are reported through [XboxPads]; they work inside RMX only.
+ */
+object XboxAdapter {
+    private const val TAG = "RmxXbox"
+    private const val VENDOR = 0x045e
+    private val PRODUCTS = setOf(0x02e6, 0x02fe, 0x02f9, 0x091e)
+    private const val ACTION_PERMISSION = "io.github.guitar24t.rmx.XBOX_USB_PERMISSION"
+
+    private class Running(val device: UsbDevice, val link: AndroidUsbLink, val dongle: Dongle, val bus: GipBus)
+
+    private lateinit var app: Context
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "RmxXboxAdapter") }
+    @Volatile private var running: Running? = null
+    @Volatile private var starting = false
+
+    val isRunning: Boolean get() = running != null
+    val isPairing: Boolean get() = running?.dongle?.pairing == true
+
+    fun init(context: Context) {
+        app = context.applicationContext
+        val filter = IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            addAction(ACTION_PERMISSION)
+        }
+        ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        scan()
+    }
+
+    /** Looks for an adapter and starts it (asking for USB access first if needed). */
+    @Synchronized
+    fun scan() {
+        if (running != null || starting) return
+        val usb = app.getSystemService(Context.USB_SERVICE) as UsbManager
+        val device = usb.deviceList.values.firstOrNull { it.vendorId == VENDOR && it.productId in PRODUCTS }
+        if (device == null) {
+            status("no adapter")
+            return
+        }
+        if (usb.hasPermission(device)) start(device) else {
+            status("waiting for USB permission")
+            val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
+            val pi = PendingIntent.getBroadcast(app, 0, Intent(ACTION_PERMISSION).setPackage(app.packageName), flags)
+            usb.requestPermission(device, pi)
+        }
+    }
+
+    fun setPairing(enabled: Boolean) {
+        val r = running ?: return
+        worker.execute { runCatching { r.dongle.setPairing(enabled) }.onFailure { Log.w(TAG, "pairing toggle failed", it) } }
+    }
+
+    private fun start(device: UsbDevice) {
+        starting = true
+        worker.execute {
+            try {
+                status("downloading firmware")
+                val firmware = DongleFirmware.obtain(app, device.productId, RmxApp.instance.http)
+                val usb = app.getSystemService(Context.USB_SERVICE) as UsbManager
+                val connection = usb.openDevice(device) ?: throw IllegalStateException("couldn't open the adapter")
+                val link = AndroidUsbLink.open(device, connection)
+                status("starting radio")
+                lateinit var bus: GipBus
+                val dongle = Dongle(link, firmware, object : GipHost {
+                    override fun onClientAdded(clientId: Int) = bus.onClientAdded(clientId)
+                    override fun onClientData(clientId: Int, data: ByteArray, offset: Int, length: Int) =
+                        bus.onClientData(clientId, data, offset, length)
+                    override fun onClientRemoved(clientId: Int) = bus.onClientRemoved(clientId)
+                })
+                bus = GipBus(dongle, XboxPads)
+                dongle.onStatus = { status(it) }
+                dongle.onUsbError = { e -> Log.w(TAG, "adapter USB error: ${e.message}"); stop("adapter disconnected") }
+                try {
+                    dongle.start() // loads firmware, starts the radio, opens pairing
+                } catch (t: Throwable) {
+                    runCatching { bus.shutdown() }
+                    runCatching { dongle.stop() } // also closes the USB link
+                    // After a cold firmware load the adapter can drop off USB and re-attach;
+                    // the attach broadcast restarts it, this catches the case where it doesn't.
+                    worker.execute { Thread.sleep(3_000); scan() }
+                    throw t
+                }
+                running = Running(device, link, dongle, bus)
+                XboxPads.control = bus
+                status("ready")
+                Log.i(TAG, "adapter %04x running".format(device.productId))
+            } catch (t: Throwable) {
+                Log.e(TAG, "adapter start failed", t)
+                status("error: ${t.message}")
+            } finally {
+                starting = false
+            }
+        }
+    }
+
+    private fun stop(reason: String) {
+        val r = running ?: return
+        running = null
+        XboxPads.control = null
+        worker.execute {
+            // Controller layer first, so its power-off packets still reach the controllers.
+            runCatching { r.bus.shutdown() }.onFailure { Log.w(TAG, "bus shutdown", it) }
+            runCatching { r.dongle.stop() }.onFailure { Log.w(TAG, "dongle stop", it) } // closes USB
+            XboxPads.clear()
+            status(reason)
+        }
+    }
+
+    private fun status(text: String) {
+        XboxPads.status = text
+        Log.i(TAG, "status: $text")
+    }
+
+    private val receiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val device: UsbDevice? = if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+            } else {
+                @Suppress("DEPRECATION") intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+            }
+            when (intent.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> scan()
+                UsbManager.ACTION_USB_DEVICE_DETACHED ->
+                    if (device != null && device.deviceName == running?.device?.deviceName) stop("adapter unplugged")
+                ACTION_PERMISSION ->
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) scan()
+                    else status("USB permission denied")
+            }
+        }
+    }
+}

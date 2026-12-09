@@ -26,7 +26,8 @@ Everything after that is native:
   and 26.8 ms at 1080p. NVIDIA's own "no upscaling while streaming" option only applies to its
   GeForce NOW app (the check is hard-coded to its package). "60 Hz while streaming" keeps the
   current resolution instead.
-- **Input:** read straight from Android's gamepad events without the usual per-refresh batching
+- **Input:** read straight from Android's gamepad events (or RMX's own Xbox Wireless Adapter
+  driver, below) without the usual per-refresh batching
   of stick and trigger motion, and without the keyboard app (IME) in the path. Every button
   change is sent the moment it happens from a dedicated thread, together with the per-frame
   telemetry the console expects; stick-only updates at most every 2 ms.
@@ -72,6 +73,28 @@ The largest remaining delay is the SHIELD's display path. Android hands the vide
 hardware as an overlay, but NVIDIA's driver composites it through the GPU into a scratch buffer
 when the output is HDR (it offers only HDR10 modes on this TV), so most frames reach the screen
 two refreshes after release (median 26.8 ms at 1080p, per `dumpsys SurfaceFlinger --latency`).
+
+## Xbox Wireless Adapter
+
+RMX has its own driver for Microsoft's USB Xbox Wireless Adapter (`045e:02e6`, `02fe`, `02f9`,
+`091e`), which Android on the SHIELD doesn't support. It's a Kotlin port of the parts of
+[xone](https://github.com/dlundqvist/xone) a gamepad needs, running on Android's USB host API
+(`app/src/main/java/io/github/guitar24t/rmx/xbox/`):
+
+- **Firmware:** on first use RMX downloads Microsoft's driver package from the Windows Update
+  catalog, unpacks the adapter firmware itself (CAB with LZX, `xbox/firmware/`), checks its
+  SHA-256 and caches it. The firmware is never part of RMX.
+- **Adapter:** loads the firmware onto the adapter's MediaTek MT76 chip, starts the radio, picks
+  a channel, and handles pairing and controller association (`xbox/transport/`).
+- **Controllers:** the Gaming Input Protocol (GIP): identification, input, guide button, rumble
+  and battery level (`xbox/gip/`). No audio and no authentication (gamepads don't need it).
+
+Plugging the adapter in offers RMX (accept the USB prompt). To pair, press **Pair controller**
+on RMX's main screen or the adapter's button, then hold the controller's pair button until its
+logo flashes quickly; paired controllers reconnect on their own afterwards. The controllers
+work while RMX is open: in a stream they go to the console; on RMX's screens and dialogs the
+D-pad or left stick moves, **A** selects and **B** goes back. Other apps can't see them (Android
+doesn't let apps add system-wide input devices).
 
 ## Controls
 
@@ -126,4 +149,11 @@ adb logcat -s RmxDiag
 
 The xHome protocol details come from two MIT-licensed projects:
 [Better xCloud](https://github.com/redphx/better-xcloud) by redphx and
-[Greenlight](https://github.com/unknownskl/greenlight) by unknownskl. See `NOTICE`.
+[Greenlight](https://github.com/unknownskl/greenlight) by unknownskl. The Xbox Wireless Adapter
+driver is ported from [xone](https://github.com/dlundqvist/xone) by Severin von Wnuck-Lipinski
+and contributors (GPL-2.0-or-later). See `NOTICE`.
+
+## License
+
+RMX is free software under the GNU General Public License, version 3 or (at your option) any
+later version. See `LICENSE`.

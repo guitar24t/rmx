@@ -1,4 +1,25 @@
-RMX includes protocol knowledge and adapted code from the following MIT-licensed projects.
+RMX is free software: you can redistribute it and/or modify it under the terms of the GNU
+General Public License as published by the Free Software Foundation, either version 3 of the
+License, or (at your option) any later version. See LICENSE.
+
+================================================================
+xone — https://github.com/dlundqvist/xone
+================================================================
+RMX's Xbox Wireless Adapter driver (app/src/main/java/io/github/guitar24t/rmx/xbox/) is a
+Kotlin port of xone, used under GPL-2.0-or-later (here, GPL-3.0-or-later).
+
+Copyright (C) 2021-2024 Severin von Wnuck-Lipinski <severinvonw@outlook.de>
+Copyright (C) 2023 Scott K Logan <logans@cottsay.net>
+and other xone contributors. xone's MediaTek MT76 code carries:
+Copyright (C) Felix Fietkau <nbd@nbd.name>
+Copyright (C) Lorenzo Bianconi <lorenzo.bianconi83@gmail.com>
+Copyright (C) Stanislaw Gruszka <stf_xl@wp.pl>
+
+The adapter's firmware is Microsoft's and is subject to Microsoft's Terms of Use
+(https://www.microsoft.com/en-us/legal/terms-of-use). RMX does not include it: it is
+downloaded from Microsoft's Windows Update catalog on the device when first needed.
+
+RMX also includes protocol knowledge and adapted code from the following MIT-licensed projects.
 
 ================================================================
 better-xcloud — https://github.com/redphx/better-xcloud

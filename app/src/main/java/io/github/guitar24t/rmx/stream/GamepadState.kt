@@ -93,6 +93,22 @@ class GamepadTracker(
 
     fun forget(deviceId: Int): Int? = slots.remove(deviceId)?.also { states.remove(it) }
 
+    /**
+     * Controllers RMX drives itself (the Xbox Wireless Adapter driver) don't have Android input
+     * devices; they get synthetic device ids at or below [EXTERNAL_BASE].
+     */
+    fun externalState(padId: Int, state: GamepadState) {
+        val index = indexFor(externalDeviceId(padId))
+        states[index] = state.copyState()
+        onChange(index, states[index]!!)
+    }
+
+    companion object {
+        const val EXTERNAL_BASE = -1000
+        fun externalDeviceId(padId: Int) = EXTERNAL_BASE - padId
+        fun externalPadId(deviceId: Int): Int? = if (deviceId <= EXTERNAL_BASE) EXTERNAL_BASE - deviceId else null
+    }
+
     fun state(index: Int): GamepadState = states.getOrPut(index) { GamepadState() }
 
     fun deviceFor(index: Int): Int? = slots.entries.firstOrNull { it.value == index }?.key

@@ -46,4 +46,5 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.webrtc)
+    testImplementation(libs.junit)
 }

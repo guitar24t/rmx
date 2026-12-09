@@ -9,6 +9,7 @@ okhttp = "5.5.1"
 coroutines = "1.11.0"
 # Google's libwebrtc, packaged by webrtc-sdk (org.webrtc API, MediaCodec hardware codecs)
 webrtc = "150.7871.09"
+junit = "4.13.2"
 
 [libraries]
 androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "coreKtx" }
@@ -19,6 +20,7 @@ androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "webkit" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 webrtc = { module = "io.github.webrtc-sdk:android", version.ref = "webrtc" }
+junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
