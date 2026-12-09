@@ -145,8 +145,16 @@ class GamepadTracker(
         s.leftY = axis(MotionEvent.AXIS_Y)
         s.rightX = axis(MotionEvent.AXIS_Z)
         s.rightY = axis(MotionEvent.AXIS_RZ)
-        s.leftTrigger = maxOf(axis(MotionEvent.AXIS_LTRIGGER), axis(MotionEvent.AXIS_BRAKE)).coerceIn(0f, 1f)
-        s.rightTrigger = maxOf(axis(MotionEvent.AXIS_RTRIGGER), axis(MotionEvent.AXIS_GAS)).coerceIn(0f, 1f)
+        // Only controllers with analog trigger axes set the triggers here. Others (Switch Pro,
+        // 8BitDo in Switch mode) send ZL/ZR as BUTTON_L2/R2 keys; reading their missing axes as 0
+        // would release a held trigger on every stick movement.
+        fun has(a: Int) = device.getMotionRange(a, event.source) != null
+        if (has(MotionEvent.AXIS_LTRIGGER) || has(MotionEvent.AXIS_BRAKE)) {
+            s.leftTrigger = maxOf(axis(MotionEvent.AXIS_LTRIGGER), axis(MotionEvent.AXIS_BRAKE)).coerceIn(0f, 1f)
+        }
+        if (has(MotionEvent.AXIS_RTRIGGER) || has(MotionEvent.AXIS_GAS)) {
+            s.rightTrigger = maxOf(axis(MotionEvent.AXIS_RTRIGGER), axis(MotionEvent.AXIS_GAS)).coerceIn(0f, 1f)
+        }
 
         // Many pads report the d-pad as a hat axis instead of key events.
         val hatX = event.getAxisValue(MotionEvent.AXIS_HAT_X)
