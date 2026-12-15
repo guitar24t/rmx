@@ -122,6 +122,19 @@ internal const val MT_AUTO_WAKEUP_CFG = 0x1208
 internal const val MT_AUTO_WAKEUP_EN = 0x00008000 // BIT(15): sleep between beacons, wake on a timer
 internal const val MT_AUX_CLK_CFG = 0x120c
 internal const val MT_WCID_DROP_BASE = 0x106c // one bit per client: drop frames sent to it
+internal const val MT_MAC_CSR0 = 0x1000 // chip ID and revision; reads garbage while the MAC is unpowered
+
+// Always-on (CFG space) power control, from mainline mt76 (mt76x02_regs.h, mt76x2/usb_init.c)
+internal const val MT_CFG_WLAN_FUN_CTRL = 0x0080
+internal const val MT_WLAN_FUN_CTRL_WLAN_EN = 0x01 // BIT(0)
+internal const val MT_WLAN_FUN_CTRL_WLAN_CLK_EN = 0x02 // BIT(1)
+internal const val MT_WLAN_FUN_CTRL_WLAN_RESET_RF = 0x04 // BIT(2)
+internal const val MT_WLAN_FUN_CTRL_FRC_WL_ANT_SEL = 0x20 // BIT(5)
+internal const val MT_CFG_WLAN_MTC_CTRL = 0x0148 // WLAN core power domain (MTCMOS)
+internal const val MT_WLAN_MTC_CTRL_MTCMOS_PWR_UP = 0x00000001 // BIT(0)
+internal const val MT_WLAN_MTC_CTRL_PWR_ACK = 0x00001000 // BIT(12)
+internal const val MT_WLAN_MTC_CTRL_PWR_ACK_S = 0x00002000 // BIT(13)
+internal const val MT_WLAN_MTC_CTRL_STATE_UP = 0x10000000 // BIT(28)
 internal const val MT_RF_PA_MODE_ADJ0 = 0x1228
 internal const val MT_RF_PA_MODE_ADJ1 = 0x122c
 internal const val MT_DACCLK_EN_DLY_CFG = 0x1264

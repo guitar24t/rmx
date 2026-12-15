@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import io.github.guitar24t.rmx.RmxApp
@@ -153,8 +154,17 @@ object XboxAdapter {
                 // they reconnect by themselves once its beacon is back.
                 dongle.onWedged = {
                     main.post {
-                        stop("adapter stopped responding, restarting", powerOff = false)
-                        scan()
+                        val now = SystemClock.elapsedRealtime()
+                        recoveries.removeAll { now - it > RECOVERY_WINDOW_MS }
+                        recoveries.add(now)
+                        if (recoveries.size > MAX_RECOVERIES) {
+                            // restarting doesn't help this time: don't keep cycling the controllers
+                            XboxLog.w(TAG, "adapter wedged ${recoveries.size} times in ${RECOVERY_WINDOW_MS / 1000} s, giving up")
+                            stop("Adapter keeps failing: unplug it and plug it back in")
+                        } else {
+                            stop("adapter stopped responding, restarting", powerOff = false)
+                            scan()
+                        }
                     }
                 }
                 try {
@@ -181,6 +191,11 @@ object XboxAdapter {
             }
         }
     }
+
+    /** When the adapter was last restarted because it stopped responding (main thread). */
+    private val recoveries = ArrayDeque<Long>()
+    private const val MAX_RECOVERIES = 3
+    private const val RECOVERY_WINDOW_MS = 180_000L
 
     private fun stop(reason: String, powerOff: Boolean = true) {
         val r = running ?: return

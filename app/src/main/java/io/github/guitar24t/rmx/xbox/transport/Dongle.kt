@@ -362,6 +362,13 @@ class Dongle(
     }
 
     private fun loadAndInit() {
+        // like mainline mt76: WLAN core reset and power domain up before the firmware
+        try {
+            XboxLog.d(TAG, "power state before start: ${radio.powerState()}")
+            radio.powerOnWlan()
+        } catch (e: IOException) {
+            XboxLog.w(TAG, "loadAndInit: WLAN power-on failed: ${e.message}")
+        }
         status("Loading adapter firmware")
         var err: IOException? = null
         for (i in 0 until FW_LOAD_TRIES) {

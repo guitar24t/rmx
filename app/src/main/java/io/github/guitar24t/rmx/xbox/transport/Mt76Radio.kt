@@ -289,14 +289,18 @@ internal class Mt76Radio(private val usb: UsbLink) {
     }
 
     /**
-     * Turns the radio off (no beacon, so controllers can't reconnect) with wake-on-wireless armed,
-     * as before a USB suspend. A later start resets the firmware and initializes everything again.
+     * Turns the radio quiet while RMX isn't using the adapter: MAC TX/RX off, so no beacon and
+     * controllers can't reconnect. A later start resets the firmware and initializes everything.
+     *
+     * Not wake-on-wireless, as the kernel driver does before a USB suspend: the chip keeps WoW's
+     * power saving across a firmware reset (only a power cycle clears it), and the radio then
+     * switched its WLAN core off and on every second or so (WLAN_FUN_CTRL WLAN_EN clear, WL
+     * MTCMOS down), dropping controllers again and again, even though the next start sent the
+     * new firmware "WoW off".
      */
     fun suspendRadio() {
         writeRegister(MT_MAC_SYS_CTRL, 0)
-        setWowEnable(true)
-        setWowTraffic(WOW_TO_HOST)
-        Log.d(TAG, "suspendRadio: suspended")
+        Log.d(TAG, "suspendRadio: radio quiet")
     }
 
     private fun setWowTraffic(traffic: Int) {
@@ -388,6 +392,84 @@ internal class Mt76Radio(private val usb: UsbLink) {
         if (!poll(MT_FCE_DMA_ADDR or MT_VEND_TYPE_CFG, 0x80000000.toInt(), 0x80000000.toInt())) {
             throw Mt76Exception(ETIMEDOUT, "firmware reset timed out")
         }
+    }
+
+    private fun cfgSet(addr: Int, bits: Int) {
+        val a = addr or MT_VEND_TYPE_CFG
+        writeRegister(a, readRegister(a) or bits)
+    }
+
+    private fun cfgClear(addr: Int, bits: Int) {
+        val a = addr or MT_VEND_TYPE_CFG
+        writeRegister(a, readRegister(a) and bits.inv())
+    }
+
+    /**
+     * Resets the WLAN core and powers its domain up, as mainline Linux mt76 does for the MT7612U
+     * before loading firmware (mt76x2_reset_wlan + mt76x2u_power_on). The kernel driver this was
+     * ported from never does: on Linux the adapter is freshly powered when the driver binds. Here
+     * it stays powered between runs, and a firmware restart alone leaves a WLAN core whose power
+     * domain dropped out (every MAC register reading 0x00000001) exactly as it was.
+     */
+    fun powerOnWlan() {
+        val fun0 = readRegister(MT_CFG_WLAN_FUN_CTRL or MT_VEND_TYPE_CFG)
+        val mtc0 = readRegister(MT_CFG_WLAN_MTC_CTRL or MT_VEND_TYPE_CFG)
+
+        // mt76x2_reset_wlan(dev, true)
+        var v = fun0 and MT_WLAN_FUN_CTRL_FRC_WL_ANT_SEL.inv()
+        if ((v and MT_WLAN_FUN_CTRL_WLAN_EN) != 0) {
+            writeRegister(MT_CFG_WLAN_FUN_CTRL or MT_VEND_TYPE_CFG, v or MT_WLAN_FUN_CTRL_WLAN_RESET_RF)
+            Thread.sleep(1)
+            v = v and MT_WLAN_FUN_CTRL_WLAN_RESET_RF.inv()
+        }
+        writeRegister(MT_CFG_WLAN_FUN_CTRL or MT_VEND_TYPE_CFG, v)
+        cfgSet(MT_CFG_WLAN_FUN_CTRL, MT_WLAN_FUN_CTRL_WLAN_EN or MT_WLAN_FUN_CTRL_WLAN_CLK_EN)
+
+        // mt76x2u_power_on: WL MTCMOS on, wait for the power acknowledgements
+        cfgSet(MT_CFG_WLAN_MTC_CTRL, MT_WLAN_MTC_CTRL_MTCMOS_PWR_UP)
+        val up = MT_WLAN_MTC_CTRL_STATE_UP or MT_WLAN_MTC_CTRL_PWR_ACK or MT_WLAN_MTC_CTRL_PWR_ACK_S
+        if (!poll(MT_CFG_WLAN_MTC_CTRL or MT_VEND_TYPE_CFG, up, up)) {
+            XboxLog.w(TAG, "powerOnWlan: WLAN power domain didn't acknowledge power-up")
+        }
+        cfgClear(MT_CFG_WLAN_MTC_CTRL, 0x7f shl 16) // memories out of power-down
+        Thread.sleep(1)
+        cfgClear(MT_CFG_WLAN_MTC_CTRL, 0xf shl 24)
+        Thread.sleep(1)
+        cfgSet(MT_CFG_WLAN_MTC_CTRL, 0xf shl 24)
+        cfgClear(MT_CFG_WLAN_MTC_CTRL, 0xfff)
+        cfgClear(0x1204, 1 shl 3) // AD/DA out of power-down
+        cfgSet(MT_CFG_WLAN_FUN_CTRL, MT_WLAN_FUN_CTRL_WLAN_EN)
+        cfgClear(0x64, 1 shl 18) // release the BBP software reset
+        powerOnRf(0)
+        powerOnRf(1)
+
+        XboxLog.d(TAG, "powerOnWlan: WLAN_FUN_CTRL 0x%08x -> 0x%08x, WLAN_MTC_CTRL 0x%08x -> 0x%08x, MAC_CSR0=0x%08x".format(
+            fun0, readRegister(MT_CFG_WLAN_FUN_CTRL or MT_VEND_TYPE_CFG),
+            mtc0, readRegister(MT_CFG_WLAN_MTC_CTRL or MT_VEND_TYPE_CFG), readRegister(MT_MAC_CSR0)))
+    }
+
+    /** mt76x2u_power_on_rf: RF bandgap, digital LDO/AFE/ABB/ADDA for one RF unit, then the RF patch. */
+    private fun powerOnRf(unit: Int) {
+        val shift = if (unit != 0) 8 else 0
+        cfgSet(0x130, 1 shl shift)
+        Thread.sleep(1)
+        cfgSet(0x130, ((1 shl 1) or (1 shl 3) or (1 shl 4) or (1 shl 5)) shl shift)
+        Thread.sleep(1)
+        cfgClear(0x130, (1 shl 2) shl shift)
+        Thread.sleep(1)
+        // mt76x2u_power_on_rf_patch
+        cfgSet(0x130, (1 shl 0) or (1 shl 16))
+        Thread.sleep(1)
+        cfgClear(0x1c, 0xff)
+        cfgSet(0x1c, 0x30)
+        writeRegister(0x14 or MT_VEND_TYPE_CFG, 0x484f)
+        Thread.sleep(1)
+        cfgSet(0x130, 1 shl 17)
+        Thread.sleep(1)
+        cfgClear(0x130, 1 shl 16)
+        Thread.sleep(1)
+        cfgSet(0x14c, (1 shl 19) or (1 shl 20))
+        writeRegister(0x530, readRegister(0x530) or 0xf)
     }
 
     /**
@@ -750,7 +832,9 @@ internal class Mt76Radio(private val usb: UsbLink) {
      */
     fun powerState(): String {
         fun r(a: Int) = "%08x".format(readRegister(a))
-        return "MAC_SYS_CTRL=${r(MT_MAC_SYS_CTRL)} MAC_STATUS=${r(MT_MAC_STATUS)} " +
+        return "WLAN_FUN_CTRL=${r(MT_CFG_WLAN_FUN_CTRL or MT_VEND_TYPE_CFG)} " +
+            "WLAN_MTC_CTRL=${r(MT_CFG_WLAN_MTC_CTRL or MT_VEND_TYPE_CFG)} MAC_CSR0=${r(MT_MAC_CSR0)} " +
+            "MAC_SYS_CTRL=${r(MT_MAC_SYS_CTRL)} MAC_STATUS=${r(MT_MAC_STATUS)} " +
             "PWR_PIN=${r(MT_PWR_PIN_CFG)} AUTO_WAKEUP=${r(MT_AUTO_WAKEUP_CFG)} " +
             "AUX_CLK=${r(MT_AUX_CLK_CFG)} WCID_DROP=${r(MT_WCID_DROP_BASE)} " +
             "BEACON_TIME=${r(MT_BEACON_TIME_CFG)} RX_FILTR=${r(MT_RX_FILTR_CFG)}"
@@ -853,12 +937,23 @@ internal class Mt76Radio(private val usb: UsbLink) {
         // association reply could reach the controller before the chip knows its address, and the
         // controller's first frames would be untagged (seen on hardware). Have the chip confirm
         // both commands first.
-        withConfirmation {
-            writeBurst(mtWcidAddr(wcid), addr, 0, ETH_ALEN)
-            sendMsCommand(MS_ADD_CLIENT, data)
-        }
+        // Diagnostics: the chip has been switching its WLAN core off at this point; find the step.
+        val before = wlanCoreOn()
+        withConfirmation { writeBurst(mtWcidAddr(wcid), addr, 0, ETH_ALEN) }
+        val afterAddr = wlanCoreOn()
+        withConfirmation { sendMsCommand(MS_ADD_CLIENT, data) }
+        val afterAdd = wlanCoreOn()
         sendWlan(msg)
+        val afterReply = wlanCoreOn()
+        Thread.sleep(5)
+        val later = wlanCoreOn()
+        XboxLog.d(TAG, "associateClient: WLAN core on: before=$before, after address=$afterAddr, " +
+            "after ADD_CLIENT=$afterAdd, after reply sent=$afterReply, 5 ms later=$later")
     }
+
+    /** Whether the WLAN core is enabled (always-on CFG register, readable even when it's off). */
+    fun wlanCoreOn(): Boolean =
+        (readRegister(MT_CFG_WLAN_FUN_CTRL or MT_VEND_TYPE_CFG) and MT_WLAN_FUN_CTRL_WLAN_EN) != 0
 
     /** The chip's address-table entry for [wcid] (MAC + block-ack mask, 8 bytes), read back over USB. */
     fun readWcidAddr(wcid: Int): ByteArray {
