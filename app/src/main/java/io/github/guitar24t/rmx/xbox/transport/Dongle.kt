@@ -628,6 +628,7 @@ class Dongle(
 
         try {
             radio.associateClient(client.wcid, addr)
+            verifyWcid(client, "after association")
         } catch (e: IOException) {
             synchronized(clientsLock) { clients[client.slot] = null }
             // the chip may have learned the WCID before the failure
@@ -974,6 +975,11 @@ class Dongle(
                 client = clients[slot]!!
                 if (!client.untaggedLogged) {
                     client.untaggedLogged = true
+                    val c = client
+                    post {
+                        dumpWcidTable()
+                        verifyWcid(c, "after untagged data")
+                    }
                     val fc = (hdr[addr2 - 10].toInt() and 0xff) or ((hdr[addr2 - 9].toInt() and 0xff) shl 8)
                     XboxLog.w(TAG, "qos data from ${macToString(client.address)} tagged wcid=$wcid, matched slot ${client.slot} " +
                         "by address (fc=0x%04x, protected=%b, len=%d)".format(fc, fc and 0x4000 != 0, frame.len))
@@ -997,6 +1003,36 @@ class Dongle(
         val len = frame.len
         post { deliverQosData(wcid, assocId, data, off, len) }
         return 0
+    }
+
+    private fun hex(b: ByteArray) = b.joinToString(":") { "%02x".format(it) }
+
+    /**
+     * Reads [client]'s address-table entry back from the chip and rewrites it if it doesn't hold
+     * the controller's address: the chip tags a controller's frames with its slot only when that
+     * entry matches, and untagged controllers lose their power-save buffering and handshake.
+     * Event thread.
+     */
+    private fun verifyWcid(client: Client, whenText: String) {
+        try {
+            val entry = radio.readWcidAddr(client.wcid)
+            if (entry.copyOf(ETH_ALEN).contentEquals(client.address)) return
+            XboxLog.w(TAG, "wcid ${client.wcid} address entry $whenText reads ${hex(entry)}, expected ${macToString(client.address)}; rewriting")
+            radio.rewriteWcidAddr(client.wcid, client.address)
+            XboxLog.w(TAG, "wcid ${client.wcid} address entry after rewrite: ${hex(radio.readWcidAddr(client.wcid))}")
+        } catch (e: Exception) {
+            XboxLog.w(TAG, "verifyWcid(${client.wcid}) failed: ${e.message}")
+        }
+    }
+
+    /** Diagnostics: the chip's first address-table entries. Event thread. */
+    private fun dumpWcidTable() {
+        try {
+            val entries = (0..4).joinToString(" | ") { "$it=${hex(radio.readWcidAddr(it))}" }
+            XboxLog.w(TAG, "wcid address table: $entries")
+        } catch (e: Exception) {
+            XboxLog.w(TAG, "dumpWcidTable failed: ${e.message}")
+        }
     }
 
     private fun handleAssociation(addr: ByteArray): Int {

@@ -807,6 +807,17 @@ internal class Mt76Radio(private val usb: UsbLink) {
         sendWlan(msg)
     }
 
+    /** The chip's address-table entry for [wcid] (MAC + block-ack mask, 8 bytes), read back over USB. */
+    fun readWcidAddr(wcid: Int): ByteArray {
+        val a = mtWcidAddr(wcid)
+        return le32Bytes(readRegister(a)) + le32Bytes(readRegister(a + 4))
+    }
+
+    /** Writes [addr] into [wcid]'s address-table entry again, confirmed. */
+    fun rewriteWcidAddr(wcid: Int, addr: ByteArray) = withConfirmation {
+        writeBurst(mtWcidAddr(wcid), addr, 0, ETH_ALEN)
+    }
+
     /**
      * Runs [block] with every command waiting until the chip has run it (as during [initRadio]).
      * If a confirmation doesn't come, sendCommand() logs it and stops waiting.
