@@ -43,6 +43,27 @@ object XboxAdapter {
     @Volatile private var starting = false
 
     val isRunning: Boolean get() = running != null
+
+    /**
+     * 5 GHz channels the adapter can be fixed to; 0 = automatic. Only the channels the adapter's
+     * channel table marks for scanning (36, 44, 149, 157): a paired controller looks for its
+     * adapter there, and doesn't find it on 40, 48, 153, 161 or 165.
+     */
+    val CHANNELS = listOf(0, 36, 44, 149, 157)
+
+    /** The channel setting (0 = automatic), kept across restarts; takes effect on [restart]. */
+    var channelSetting: Int
+        get() = app.getSharedPreferences("xbox", Context.MODE_PRIVATE).getInt("channel", 0)
+        set(v) = app.getSharedPreferences("xbox", Context.MODE_PRIVATE).edit().putInt("channel", v).apply()
+
+    /** The channel the radio is on, 0 when not running. */
+    val channelInUse: Int get() = running?.dongle?.channel ?: 0
+
+    /** Stops the adapter (controllers power off) and starts it again with the current settings. */
+    fun restart() {
+        if (running != null) stop("restarting")
+        scan()
+    }
     val isPairing: Boolean get() = running?.dongle?.pairing == true
 
     fun init(context: Context) {
@@ -117,7 +138,9 @@ object XboxAdapter {
                 val link = AndroidUsbLink.open(device, connection)
                 status("starting radio")
                 lateinit var bus: GipBus
-                val dongle = Dongle(link, firmware, object : GipHost {
+                val channel = channelSetting
+                if (channel != 0) XboxLog.i(TAG, "using fixed channel $channel")
+                val dongle = Dongle(link, firmware, preferredChannel = channel, host = object : GipHost {
                     override fun onClientAdded(clientId: Int) = bus.onClientAdded(clientId)
                     override fun onClientData(clientId: Int, data: ByteArray, offset: Int, length: Int) =
                         bus.onClientData(clientId, data, offset, length)
@@ -126,6 +149,14 @@ object XboxAdapter {
                 bus = GipBus(dongle, XboxPads)
                 dongle.onStatus = { status(it) }
                 dongle.onUsbError = { e -> Log.w(TAG, "adapter USB error: ${e.message}"); stop("adapter disconnected") }
+                // Wedged firmware: restart the adapter without powering the controllers off, so
+                // they reconnect by themselves once its beacon is back.
+                dongle.onWedged = {
+                    main.post {
+                        stop("adapter stopped responding, restarting", powerOff = false)
+                        scan()
+                    }
+                }
                 try {
                     dongle.start() // loads firmware, starts the radio, opens pairing
                 } catch (t: Throwable) {
@@ -151,14 +182,14 @@ object XboxAdapter {
         }
     }
 
-    private fun stop(reason: String) {
+    private fun stop(reason: String, powerOff: Boolean = true) {
         val r = running ?: return
         running = null
         XboxPads.control = null
         worker.execute {
             // Controller layer first, so its power-off packets still reach the controllers.
-            runCatching { r.bus.shutdown() }.onFailure { Log.w(TAG, "bus shutdown", it) }
-            runCatching { r.dongle.stop() }.onFailure { Log.w(TAG, "dongle stop", it) } // closes USB
+            runCatching { r.bus.shutdown(powerOff) }.onFailure { Log.w(TAG, "bus shutdown", it) }
+            runCatching { r.dongle.stop(powerOff) }.onFailure { Log.w(TAG, "dongle stop", it) } // closes USB
             XboxPads.clear()
             status(reason)
         }

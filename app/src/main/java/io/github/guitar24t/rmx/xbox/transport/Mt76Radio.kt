@@ -492,12 +492,25 @@ internal class Mt76Radio(private val usb: UsbLink) {
         if (channel == null) channel = channels.last()
     }
 
+    /**
+     * A channel number to use instead of the evaluated one (0 = automatic). The evaluation picks
+     * the first channel with the highest allowed transmit power, which is every 5 GHz channel
+     * alike, so it always lands on 36 whatever else uses it; a fixed channel can avoid busy ones.
+     */
+    @Volatile var preferredChannel = 0
+
     private fun initChannels() {
         // enable promiscuous mode
         writeRegister(MT_RX_FILTR_CFG, 0x014f13)
         evaluateChannels()
         // disable promiscuous mode
         writeRegister(MT_RX_FILTR_CFG, 0x017f17)
+
+        if (preferredChannel != 0) {
+            val preferred = channels.firstOrNull { it.index == preferredChannel }
+            if (preferred != null) channel = preferred
+            else XboxLog.w(TAG, "initChannels: channel $preferredChannel isn't available, using ${channel?.index}")
+        }
 
         val chan = channel!!
         XboxLog.d(TAG, "initChannels: channel=${chan.index}")
@@ -666,6 +679,10 @@ internal class Mt76Radio(private val usb: UsbLink) {
 
     private fun clearKeys() {
         for (i in 0 until NUM_WCID) {
+            // Client address entries too: the adapter stays powered between runs, and a stale
+            // entry holding a controller's address next to its new one confuses the chip's
+            // matching of received frames to clients. Entry 0 isn't a client's.
+            if (i != 0) clearRange(mtWcidAddr(i), 8)
             clearRange(mtWcidAttr(i), 4)
             clearRange(mtWcidIv(i), 8)
             clearRange(mtWcidKey(i), 32)
@@ -701,6 +718,42 @@ internal class Mt76Radio(private val usb: UsbLink) {
         setWowEnable(false)
 
         setPairing(false)
+
+        // The adapter is the access point and has to stay awake: make sure the MAC's own
+        // sleep-between-beacons timer is off (neither xone nor the reset default sets it, but
+        // nothing cleared it either, and a warm-reset chip keeps whatever was there).
+        val wake = readRegister(MT_AUTO_WAKEUP_CFG)
+        if ((wake and MT_AUTO_WAKEUP_EN) != 0) {
+            XboxLog.w(TAG, "initRadio: MAC auto-sleep was on (AUTO_WAKEUP_CFG=0x%08x), turning it off".format(wake))
+            writeRegister(MT_AUTO_WAKEUP_CFG, wake and MT_AUTO_WAKEUP_EN.inv())
+        }
+        XboxLog.d(TAG, "initRadio: ${powerState()}")
+    }
+
+    /** Tells the firmware to put the radio in its on (full power) state, confirmed. */
+    fun wakeRadio() = withConfirmation { setPowerMode(MT_RADIO_ON) }
+
+    /**
+     * Whether the chip answers register reads. While the radio runs, MAC_SYS_CTRL has TX and RX
+     * enabled (0x0c); a wedged adapter answers every read with the same placeholder (0x00000001)
+     * and stops passing controller traffic.
+     */
+    fun registersAnswer(): Boolean {
+        val v = readRegister(MT_MAC_SYS_CTRL)
+        val txRx = MT_MAC_SYS_CTRL_ENABLE_TX or MT_MAC_SYS_CTRL_ENABLE_RX
+        return (v and txRx) == txRx && (v and MT_MAC_SYS_CTRL_RESET_CSR) == 0
+    }
+
+    /**
+     * Diagnostics: the MAC's power and client-drop state, read over USB. Register reads that
+     * return the same odd value everywhere point at a chip whose MAC isn't accessible (asleep).
+     */
+    fun powerState(): String {
+        fun r(a: Int) = "%08x".format(readRegister(a))
+        return "MAC_SYS_CTRL=${r(MT_MAC_SYS_CTRL)} MAC_STATUS=${r(MT_MAC_STATUS)} " +
+            "PWR_PIN=${r(MT_PWR_PIN_CFG)} AUTO_WAKEUP=${r(MT_AUTO_WAKEUP_CFG)} " +
+            "AUX_CLK=${r(MT_AUX_CLK_CFG)} WCID_DROP=${r(MT_WCID_DROP_BASE)} " +
+            "BEACON_TIME=${r(MT_BEACON_TIME_CFG)} RX_FILTR=${r(MT_RX_FILTR_CFG)}"
     }
 
     /**

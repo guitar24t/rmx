@@ -180,9 +180,10 @@ class GipBus internal constructor(
      * transport is closed so the power-off packets can go out, and not from inside an
      * [XboxPadListener] callback (it takes the per-client driver locks). Idempotent.
      */
-    fun shutdown() {
+    /** [powerOff] = false leaves the controllers on (a restart of the adapter they'll rejoin). */
+    fun shutdown(powerOff: Boolean = true) {
         if (!shut.compareAndSet(false, true)) return
-        for (adap in adapters.values.toList()) powerOffAdapter(adap)
+        if (powerOff) for (adap in adapters.values.toList()) powerOffAdapter(adap)
         for (id in adapters.keys.toList()) adapters.remove(id)?.let { destroyAdapter(it) }
         work.shutdown()
         if (Thread.currentThread() !== workThread) {

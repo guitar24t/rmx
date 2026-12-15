@@ -115,6 +115,13 @@ internal const val MT_BEACON_TIME_CFG_TBTT_EN = 0x00080000 // BIT(19)
 internal const val MT_BEACON_TIME_CFG_BEACON_TX = 0x00100000 // BIT(20)
 
 internal const val MT_PWR_PIN_CFG = 0x1204
+
+// MAC power-save block (same layout across the RT2860/MT76x0/MT76x2 MAC family)
+internal const val MT_MAC_STATUS = 0x1200
+internal const val MT_AUTO_WAKEUP_CFG = 0x1208
+internal const val MT_AUTO_WAKEUP_EN = 0x00008000 // BIT(15): sleep between beacons, wake on a timer
+internal const val MT_AUX_CLK_CFG = 0x120c
+internal const val MT_WCID_DROP_BASE = 0x106c // one bit per client: drop frames sent to it
 internal const val MT_RF_PA_MODE_ADJ0 = 0x1228
 internal const val MT_RF_PA_MODE_ADJ1 = 0x122c
 internal const val MT_DACCLK_EN_DLY_CFG = 0x1264

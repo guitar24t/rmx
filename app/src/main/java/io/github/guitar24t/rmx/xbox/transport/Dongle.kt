@@ -52,6 +52,8 @@ class Dongle(
     private val usb: UsbLink,
     private val firmware: ByteArray,
     private val host: GipHost,
+    /** Radio channel to use (0 = automatic); see [Mt76Radio.preferredChannel]. */
+    preferredChannel: Int = 0,
 ) : GipTransport {
 
     /** Human-readable status (pairing on/off, controller joined/left, errors); any thread. */
@@ -62,6 +64,12 @@ class Dongle(
      * owner should then [stop] the dongle (which then doesn't try to power off controllers).
      */
     @Volatile var onUsbError: ((Throwable) -> Unit)? = null
+
+    /**
+     * Called (once, on the event thread) when the adapter stopped answering for
+     * [WEDGE_RESTART_MS]: its firmware needs a restart, see [checkHealth].
+     */
+    @Volatile var onWedged: (() -> Unit)? = null
 
     /**
      * Optional: powers off one client through the GIP layer (upstream's gip_power_off_adapter(): a GIP
@@ -90,7 +98,10 @@ class Dongle(
 
     private enum class State { NEW, STARTING, READY, FAILED, STOPPED }
 
-    private val radio = Mt76Radio(usb)
+    private val radio = Mt76Radio(usb).also { it.preferredChannel = preferredChannel }
+
+    /** The radio channel in use, 0 until the radio is initialized. */
+    val channel: Int get() = radio.channel?.index ?: 0
 
     private val stateLock = Any()
     @Volatile private var state = State.NEW
@@ -130,6 +141,9 @@ class Dongle(
     private val pairingWork = DelayedWork(onEventThread = false) { pairingTimeout() }
     private val pairingScanWork = DelayedWork(onEventThread = false) { pairingScan() }
     private val handshakeWork = DelayedWork(onEventThread = true) { handshakeCheck() }
+    private val healthWork = DelayedWork(onEventThread = true) { checkHealth() }
+    private var unhealthySince = 0L // event thread; 0 = healthy
+    private var wedgeReported = false // event thread
 
     // ---- Public API ----
 
@@ -208,14 +222,31 @@ class Dongle(
      * Powers off the controllers (unless the adapter is gone), stops the event and timer threads,
      * removes the remaining clients from the GIP layer and closes [usb]. Idempotent.
      */
-    fun stop() {
+    /**
+     * [powerOff] = false skips telling the controllers to power off and suspending the radio:
+     * for a restart of a wedged adapter, where the controllers should simply reconnect.
+     */
+    fun stop(powerOff: Boolean = true) {
         if (!stopping.compareAndSet(false, true)) return
         Log.d(TAG, "stop")
 
         // If the adapter was unplugged, the clients can't be told to power off, and waiting for
         // them to disconnect would only take PWR_OFF_TIMEOUT_MS.
-        if (state == State.READY && !usbFailed.get()) {
-            if (!powerOffClients()) XboxLog.d(TAG, "stop: power off failed")
+        if (state == State.READY && !usbFailed.get() && powerOff) {
+            if (!powerOffClients()) {
+                XboxLog.d(TAG, "stop: power off failed")
+                // The adapter stays powered: make the firmware forget controllers that didn't
+                // leave, or the next start inherits them (losses reported for an empty slot,
+                // the controller's address in two slots).
+                val left = synchronized(clientsLock) { clients.filterNotNull() }
+                for (client in left) {
+                    try {
+                        radio.removeClient(client.wcid)
+                    } catch (e: Exception) {
+                        XboxLog.w(TAG, "stop: removing wcid ${client.wcid} failed: ${e.message}")
+                    }
+                }
+            }
             // Radio off while RMX isn't using the adapter: no beacon for controllers to find, LED
             // off. Needs the command endpoint, so before input stops.
             try {
@@ -231,6 +262,7 @@ class Dongle(
         inputStopped = true
         runOnEventThread(FLUSH_TIMEOUT_MS) {}
         handshakeWork.cancel()
+        healthWork.cancel()
         pairingWork.cancel()
         pairingScanWork.cancel()
 
@@ -387,6 +419,56 @@ class Dongle(
         // channel scan whenever no controller is connected) made reconnecting controllers drop
         // and chase the channel. Pairing is RMX's Pair button or the adapter's button.
         status("Adapter ready")
+        healthWork.mod(HEALTH_INTERVAL_MS)
+    }
+
+    /**
+     * Health watchdog. Sometimes, usually right after a controller associates, the adapter's
+     * firmware stops working: every register read returns the same placeholder, the controller's
+     * frames stop arriving (or arrive untagged), and the controller keeps associating again while
+     * its handshake never completes. It can recover by itself on the next loss, or stay like that
+     * for good; a firmware restart always fixes it. Event thread.
+     */
+    private fun checkHealth() {
+        if (state != State.READY || stopping.get()) return
+        val healthy = try {
+            radio.registersAnswer()
+        } catch (e: Exception) {
+            false
+        }
+        val now = now()
+        if (healthy) {
+            if (unhealthySince != 0L) XboxLog.i(TAG, "health: adapter answering again after ${now - unhealthySince} ms")
+            unhealthySince = 0L
+        } else if (unhealthySince == 0L) {
+            unhealthySince = now
+            XboxLog.w(TAG, "health: adapter stopped answering register reads")
+            logPowerState("when it stopped answering")
+            // If the firmware took the chip into a power-saving state, this brings it back.
+            val woke = try {
+                radio.wakeRadio()
+                radio.registersAnswer()
+            } catch (e: Exception) {
+                XboxLog.w(TAG, "health: RADIO_ON failed: ${e.message}")
+                false
+            }
+            if (woke) {
+                XboxLog.i(TAG, "health: RADIO_ON brought the adapter back")
+                unhealthySince = 0L
+            } else {
+                XboxLog.w(TAG, "health: still not answering after RADIO_ON")
+            }
+        } else if (now - unhealthySince >= WEDGE_RESTART_MS && !wedgeReported) {
+            wedgeReported = true
+            XboxLog.w(TAG, "health: adapter unresponsive for ${now - unhealthySince} ms, restarting its firmware")
+            try {
+                onWedged?.invoke()
+            } catch (e: Exception) {
+                Log.e(TAG, "onWedged failed", e)
+            }
+            return
+        }
+        healthWork.mod(if (unhealthySince != 0L) UNHEALTHY_INTERVAL_MS else HEALTH_INTERVAL_MS)
     }
 
     // ---- Pairing ----
@@ -1015,13 +1097,37 @@ class Dongle(
      */
     private fun verifyWcid(client: Client, whenText: String) {
         try {
+            // a wedged adapter answers every read with a placeholder: nothing to compare then
+            if (!radio.registersAnswer()) {
+                XboxLog.w(TAG, "wcid ${client.wcid} check $whenText: adapter isn't answering register reads")
+                if (unhealthySince == 0L) healthWork.mod(0) // start recovering now
+                return
+            }
             val entry = radio.readWcidAddr(client.wcid)
             if (entry.copyOf(ETH_ALEN).contentEquals(client.address)) return
             XboxLog.w(TAG, "wcid ${client.wcid} address entry $whenText reads ${hex(entry)}, expected ${macToString(client.address)}; rewriting")
+            logPowerState("with a bad address entry")
             radio.rewriteWcidAddr(client.wcid, client.address)
             XboxLog.w(TAG, "wcid ${client.wcid} address entry after rewrite: ${hex(radio.readWcidAddr(client.wcid))}")
         } catch (e: Exception) {
             XboxLog.w(TAG, "verifyWcid(${client.wcid}) failed: ${e.message}")
+        }
+    }
+
+    private var lastPowerLogAt = 0L
+
+    /** When a stale firmware client was last removed, per WCID (see [handleLoss]). USB reader thread. */
+    private val staleRemovedAt = LongArray(MAX_CLIENTS + 1) { Long.MIN_VALUE / 2 }
+
+    /** Diagnostics: the chip's power state (at most once a second, losses come in bursts). Event thread. */
+    private fun logPowerState(whenText: String) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastPowerLogAt < 1_000) return
+        lastPowerLogAt = now
+        try {
+            XboxLog.w(TAG, "power state $whenText: ${radio.powerState()}")
+        } catch (e: Exception) {
+            XboxLog.w(TAG, "power state $whenText: read failed: ${e.message}")
         }
     }
 
@@ -1081,6 +1187,22 @@ class Dongle(
         val wcid = msg[0]
         if (wcid == 0 || wcid > MAX_CLIENTS) return 0
         XboxLog.d(TAG, "handleLoss: wcid=$wcid")
+        post { logPowerState("on loss of wcid $wcid") }
+        if (getAssocId(wcid, null) == 0) {
+            // The firmware still tracks a client RMX doesn't have (one left over from before a
+            // restart, or a removal that failed): it reports it lost every second until told to
+            // forget it, and keeps its slot state alive. Remove it, at most every few seconds.
+            val now = now()
+            if (now - staleRemovedAt[wcid] >= STALE_REMOVE_INTERVAL_MS) {
+                staleRemovedAt[wcid] = now
+                queueEvent("REMOVE_STALE_CLIENT") {
+                    if (getAssocId(wcid, null) != 0) return@queueEvent
+                    XboxLog.w(TAG, "handleLoss: firmware still tracks wcid $wcid, which has no client; removing it")
+                    radio.removeClient(wcid)
+                }
+            }
+            return 0
+        }
         return handleDisassociation(wcid, null)
     }
 
@@ -1175,6 +1297,10 @@ class Dongle(
 
         /** Controller slots (client IDs 0 until MAX_CLIENTS). */
         const val MAX_CLIENTS = 16
+        private const val STALE_REMOVE_INTERVAL_MS = 5_000L
+        private const val HEALTH_INTERVAL_MS = 2_000L
+        private const val UNHEALTHY_INTERVAL_MS = 1_000L
+        private const val WEDGE_RESTART_MS = 4_000L
 
         private const val LEN_CMD_PKT = 0x0654
         private const val LEN_WLAN_PKT = 0x8400

@@ -34,19 +34,29 @@ class MainActivity : ComponentActivity() {
     private var silentAttempted = false
     private lateinit var xboxStatus: android.widget.TextView
     private lateinit var xboxPair: android.widget.Button
+    private lateinit var xboxChannel: android.widget.Button
     private val xboxTick = object : Runnable {
         override fun run() {
-            val n = XboxPads.connectedCount
-            val controllers = if (n == 0) "no controller connected (press its Xbox button)" else "$n controller${if (n == 1) "" else "s"} connected"
-            xboxStatus.text = when {
-                XboxAdapter.isPairing -> "Pairing: hold the controller's pair button until its logo flashes fast"
-                XboxAdapter.isRunning -> "Ready · $controllers"
-                else -> XboxPads.status.replaceFirstChar { it.uppercase() }
-            }
-            xboxPair.text = if (XboxAdapter.isPairing) "Stop pairing" else "Pair controller"
-            xboxPair.isEnabled = XboxAdapter.isRunning
+            updateXbox()
             xboxStatus.postDelayed(this, 1_000)
         }
+    }
+
+    /** Applies a channel change once the user stops cycling through channels. */
+    private val applyChannel = Runnable { XboxAdapter.restart() }
+
+    private fun updateXbox() {
+        val n = XboxPads.connectedCount
+        val controllers = if (n == 0) "no controller connected (press its Xbox button)" else "$n controller${if (n == 1) "" else "s"} connected"
+        xboxStatus.text = when {
+            XboxAdapter.isPairing -> "Pairing: hold the controller's pair button until its logo flashes fast"
+            XboxAdapter.isRunning -> "Ready on channel ${XboxAdapter.channelInUse} · $controllers"
+            else -> XboxPads.status.replaceFirstChar { it.uppercase() }
+        }
+        xboxPair.text = if (XboxAdapter.isPairing) "Stop pairing" else "Pair controller"
+        val ch = XboxAdapter.channelSetting
+        xboxChannel.text = "Channel: ${if (ch == 0) "auto" else ch}"
+        xboxPair.isEnabled = XboxAdapter.isRunning
     }
 
     override fun onResume() {
@@ -221,8 +231,17 @@ class MainActivity : ComponentActivity() {
         section(root, "Xbox controller adapter")
         val xboxRow = row()
         xboxPair = tvButton("") { XboxAdapter.setPairing(!XboxAdapter.isPairing) }.compact()
+        xboxChannel = tvButton("") {
+            val all = XboxAdapter.CHANNELS
+            XboxAdapter.channelSetting = all[(all.indexOf(XboxAdapter.channelSetting) + 1) % all.size]
+            updateXbox()
+            // restart the adapter on the new channel once the user settles on one
+            xboxStatus.removeCallbacks(applyChannel)
+            xboxStatus.postDelayed(applyChannel, 1_500)
+        }.compact()
         xboxStatus = label("", 16f, muted = true)
-        xboxRow.addWithMargin(xboxPair, end = dp(16))
+        xboxRow.addWithMargin(xboxPair, end = dp(12))
+        xboxRow.addWithMargin(xboxChannel, end = dp(16))
         xboxRow.addWithMargin(xboxStatus)
         root.addView(xboxRow, LinearLayout.LayoutParams(-1, -2))
 
