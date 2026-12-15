@@ -6,19 +6,21 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbRequest
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * [UsbLink] on Android's USB host API (control transfers and bulk endpoints).
  *
- * Each IN endpoint gets its own reader thread doing blocking bulk reads in a loop, so a callback
- * that waits on another endpoint (a command waiting for its response) can't stall it. OUT writes
- * are serialized per endpoint to keep their order.
+ * IN endpoints keep several asynchronous reads queued (see [InReader]); OUT writes are
+ * serialized per endpoint to keep their order.
  */
 class AndroidUsbLink private constructor(
     private val device: UsbDevice,
@@ -30,7 +32,6 @@ class AndroidUsbLink private constructor(
     private val endpoints: Map<Int, UsbEndpoint> =
         (0 until iface.endpointCount).map { iface.getEndpoint(it) }.associateBy { it.address }
     private val outLocks = ConcurrentHashMap<Int, Any>()
-    private val readers = CopyOnWriteArrayList<Thread>()
     @Volatile private var closed = false
     @Volatile private var outFailures = 0L
 
@@ -67,6 +68,34 @@ class AndroidUsbLink private constructor(
         }
     }
 
+    /**
+     * One IN endpoint's queued reads. Like the kernel driver's URB pools, several reads stay
+     * queued at all times, so the adapter always has somewhere to put data: with a single blocking
+     * read, gaps between reads let its buffers back up, frames were lost, and the chip reported
+     * connected controllers as lost.
+     */
+    private inner class InReader(
+        val ep: UsbEndpoint,
+        val bufferSize: Int,
+        count: Int,
+        val onData: (data: ByteArray, length: Int) -> Unit,
+    ) {
+        val slots = List(count) { Slot(this, UsbRequest(), ByteBuffer.allocateDirect(bufferSize)) }
+        val scratch = ByteArray(bufferSize)
+        var reads = 0L; var bytes = 0L; var empty = 0L; var requeueFailures = 0L
+    }
+
+    private class Slot(val reader: InReader, val request: UsbRequest, val buffer: ByteBuffer)
+
+    private val inReaders = CopyOnWriteArrayList<InReader>()
+    @Volatile private var reaper: Thread? = null
+
+    /**
+     * Starts queued reads on an IN endpoint. All endpoints are completed by one reaper thread (on
+     * Android, completions are per connection), in order per endpoint; [onData] runs on it and must
+     * not block. Read errors complete as empty reads and are simply re-queued, like the kernel
+     * driver does; an unplug arrives as Android's USB-detached broadcast.
+     */
     override fun startReading(
         endpointAddress: Int,
         bufferSize: Int,
@@ -75,57 +104,80 @@ class AndroidUsbLink private constructor(
     ) {
         val ep = endpoints[endpointAddress] ?: throw IllegalArgumentException("no endpoint 0x%02x".format(endpointAddress))
         require(ep.direction == UsbConstants.USB_DIR_IN) { "endpoint 0x%02x isn't IN".format(endpointAddress) }
-        val thread = Thread({
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
-            val buf = ByteArray(bufferSize)
-            // Read errors are normal on this adapter: like the kernel driver, just read again.
-            // An unplug arrives as Android's USB-detached broadcast; close() ends the loop.
-            var consecutiveQuick = 0
-            var reads = 0L; var bytes = 0L; var quick = 0L; var timeouts = 0L
-            var windowStart = SystemClock.uptimeMillis()
-            while (!closed) {
-                val started = SystemClock.uptimeMillis()
-                val n = connection.bulkTransfer(ep, buf, bufferSize, READ_TIMEOUT_MS)
-                val now = SystemClock.uptimeMillis()
-                when {
-                    n > 0 -> {
-                        consecutiveQuick = 0
-                        reads++; bytes += n
-                        try {
-                            onData(buf, n)
-                        } catch (t: Throwable) {
-                            Log.e(TAG, "IN 0x%02x handler failed".format(endpointAddress), t)
-                        }
-                    }
-                    n == 0 -> consecutiveQuick = 0
-                    // -1 is both "timed out" and "failed"; failures return at once, timeouts don't.
-                    now - started < READ_TIMEOUT_MS / 4 -> {
-                        quick++
-                        if (++consecutiveQuick > 3) SystemClock.sleep(minOf(consecutiveQuick, 20).toLong())
-                    }
-                    else -> { timeouts++; consecutiveQuick = 0 }
-                }
-                if (now - windowStart >= STATS_INTERVAL_MS) {
-                    if (reads > 0 || quick > 0) {
-                        val line = "IN 0x%02x last %ds: %d reads, %d bytes, %d failed, %d timeouts"
-                            .format(endpointAddress, (now - windowStart) / 1000, reads, bytes, quick, timeouts)
-                        if (quick > 0) XboxLog.w(TAG, line) else Log.d(TAG, line)
-                    }
-                    reads = 0; bytes = 0; quick = 0; timeouts = 0
-                    windowStart = now
-                }
+        val reader = InReader(ep, bufferSize, if (bufferSize >= 4096) BIG_READS else SMALL_READS, onData)
+        for (slot in reader.slots) {
+            if (!slot.request.initialize(connection, ep)) throw IOException("couldn't set up reads on 0x%02x".format(endpointAddress))
+            slot.request.clientData = slot
+        }
+        inReaders += reader
+        for (slot in reader.slots) queue(slot)
+        synchronized(this) {
+            if (reaper == null) {
+                reaper = Thread(::reap, "RmxXboxUsbIn").apply { isDaemon = true; start() }
             }
-        }, "RmxXboxUsbIn%02x".format(endpointAddress))
-        thread.isDaemon = true
-        readers += thread
-        thread.start()
+        }
+    }
+
+    private fun queue(slot: Slot): Boolean {
+        slot.buffer.clear()
+        return slot.request.queue(slot.buffer)
+    }
+
+    private fun reap() {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+        var windowStart = SystemClock.uptimeMillis()
+        while (!closed) {
+            val request = try {
+                connection.requestWait(REAP_TIMEOUT_MS)
+            } catch (_: TimeoutException) {
+                null
+            } catch (t: Throwable) {
+                if (!closed) Log.w(TAG, "requestWait failed: ${t.message}")
+                SystemClock.sleep(10)
+                null
+            }
+            val slot = request?.clientData as? Slot
+            if (slot != null && !closed) {
+                val r = slot.reader
+                val n = slot.buffer.position()
+                if (n > 0) {
+                    r.reads++; r.bytes += n
+                    slot.buffer.flip()
+                    slot.buffer.get(r.scratch, 0, n)
+                    try {
+                        r.onData(r.scratch, n)
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "IN 0x%02x handler failed".format(r.ep.address), t)
+                    }
+                } else {
+                    r.empty++
+                }
+                if (!closed && !queue(slot)) r.requeueFailures++
+            } else if (request == null && !closed) {
+                // nothing completed in REAP_TIMEOUT_MS, or the connection hiccuped
+            }
+            val now = SystemClock.uptimeMillis()
+            if (now - windowStart >= STATS_INTERVAL_MS) {
+                for (r in inReaders) {
+                    if (r.reads == 0L && r.empty == 0L && r.requeueFailures == 0L) continue
+                    val line = "IN 0x%02x last %ds: %d reads, %d bytes, %d empty/failed, %d requeue failures"
+                        .format(r.ep.address, (now - windowStart) / 1000, r.reads, r.bytes, r.empty, r.requeueFailures)
+                    if (r.empty > 0 || r.requeueFailures > 0) XboxLog.w(TAG, line) else Log.d(TAG, line)
+                    r.reads = 0; r.bytes = 0; r.empty = 0; r.requeueFailures = 0
+                }
+                windowStart = now
+            }
+        }
     }
 
     override fun close() {
-        if (closed && readers.isEmpty()) return
+        if (closed && reaper == null) return
         closed = true
-        for (t in readers) if (t !== Thread.currentThread()) runCatching { t.join(READ_TIMEOUT_MS * 2L) }
-        readers.clear()
+        for (r in inReaders) for (slot in r.slots) runCatching { slot.request.cancel() }
+        reaper?.let { if (it !== Thread.currentThread()) runCatching { it.join(REAP_TIMEOUT_MS * 3) } }
+        reaper = null
+        for (r in inReaders) for (slot in r.slots) runCatching { slot.request.close() }
+        inReaders.clear()
         runCatching { connection.releaseInterface(iface) }
         runCatching { connection.close() }
     }
@@ -134,7 +186,10 @@ class AndroidUsbLink private constructor(
 
     companion object {
         private const val TAG = "RmxXboxUsb"
-        private const val READ_TIMEOUT_MS = 200
+        private const val REAP_TIMEOUT_MS = 200L
+        /** Reads kept queued: the wireless-data endpoint (32 KB reads) and the command endpoint. */
+        private const val BIG_READS = 8
+        private const val SMALL_READS = 4
         private const val STATS_INTERVAL_MS = 5_000L
 
         /** Opens the adapter's vendor interface; the caller must already hold USB permission. */

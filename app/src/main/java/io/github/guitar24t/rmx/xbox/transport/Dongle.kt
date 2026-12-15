@@ -84,6 +84,8 @@ class Dongle(
         var gipStarted = false
         /** Tells this association apart from later ones in the same slot. */
         var assocId = 0
+        /** Logged once per association: its data arrived without the chip's slot tag. */
+        @Volatile var untaggedLogged = false
     }
 
     private enum class State { NEW, STARTING, READY, FAILED, STOPPED }
@@ -930,13 +932,55 @@ class Dongle(
         }
     }
 
-    private fun handleQosData(frame: PacketBuffer, wcid: Int, hdr: ByteArray, addr2: Int): Int {
-        if (wcid == 0 || wcid > MAX_CLIENTS) return 0
+    // Diagnostics: QoS data frames per 5 s, delivered vs dropped (and why), for the driver log.
+    private var qosWindowStart = now()
+    private var qosDelivered = 0
+    private var qosBadWcid = 0
+    private var qosNoClient = 0
+    private var qosLastDrop = ""
 
+    private fun countQos(delivered: Boolean, why: String, wcid: Int, hdr: ByteArray, addr2: Int) {
+        if (delivered) qosDelivered++ else {
+            if (why == "wcid") qosBadWcid++ else qosNoClient++
+            qosLastDrop = "wcid=$wcid from ${macToString(hdr.copyOfRange(addr2, addr2 + ETH_ALEN))}"
+        }
+        val t = now()
+        if (t - qosWindowStart >= 5_000) {
+            if (qosBadWcid + qosNoClient > 0 || qosDelivered > 0 && synchronized(clientsLock) { clients.any { it != null } }) {
+                XboxLog.d(TAG, "qos data last 5s: delivered=$qosDelivered, dropped bad wcid=$qosBadWcid, " +
+                    "dropped no matching client=$qosNoClient${if (qosLastDrop.isNotEmpty()) " (last: $qosLastDrop)" else ""}")
+            }
+            qosWindowStart = t; qosDelivered = 0; qosBadWcid = 0; qosNoClient = 0; qosLastDrop = ""
+        }
+    }
+
+    private fun handleQosData(frame: PacketBuffer, chipWcid: Int, hdr: ByteArray, addr2: Int): Int {
+        var wcid = chipWcid
         val assocId = synchronized(clientsLock) {
-            val client = clients[wcid - 1]
-            // data left over from a previous client in this slot isn't ours
-            if (client == null || !macEquals(hdr, addr2, client.address)) return 0
+            var client = if (wcid in 1..MAX_CLIENTS) clients[wcid - 1] else null
+            // Data left over from a previous client in this slot isn't ours.
+            if (client != null && !macEquals(hdr, addr2, client.address)) client = null
+            if (client == null) {
+                // The chip tags a frame with the slot (WCID) whose address it matches. Seen on
+                // hardware: after some associations it tagged every frame from the controller as
+                // unknown (255), so the GIP handshake never started and the controller kept
+                // re-associating. A registered controller's address is as good an identifier as
+                // the tag (the tag is checked against it anyway), so match by address.
+                val slot = clients.indexOfFirst { it != null && macEquals(hdr, addr2, it.address) }
+                if (slot < 0) {
+                    countQos(false, if (wcid in 1..MAX_CLIENTS) "client" else "wcid", wcid, hdr, addr2)
+                    return 0
+                }
+                client = clients[slot]!!
+                if (!client.untaggedLogged) {
+                    client.untaggedLogged = true
+                    val fc = (hdr[addr2 - 10].toInt() and 0xff) or ((hdr[addr2 - 9].toInt() and 0xff) shl 8)
+                    XboxLog.w(TAG, "qos data from ${macToString(client.address)} tagged wcid=$wcid, matched slot ${client.slot} " +
+                        "by address (fc=0x%04x, protected=%b, len=%d)".format(fc, fc and 0x4000 != 0, frame.len))
+                }
+                wcid = client.wcid
+            }
+            countQos(true, "", wcid, hdr, addr2)
             // Active data traffic is the strongest sign that we are on the right channel: keep
             // the pairing scan from moving away while a controller is mid-handshake.
             if (pairingOn) lastWlanRx = now()

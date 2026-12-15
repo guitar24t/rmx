@@ -16,6 +16,7 @@
 package io.github.guitar24t.rmx.xbox.transport
 
 import android.util.Log
+import io.github.guitar24t.rmx.xbox.XboxLog
 import io.github.guitar24t.rmx.xbox.UsbLink
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -202,7 +203,7 @@ internal class Mt76Radio(private val usb: UsbLink) {
             val sent = sendMessage(msg)
 
             if (seq != 0 && sent && !awaitResponse(seq, USB_TIMEOUT_MS)) {
-                Log.i(TAG, "sendCommand: no response to command $cmd, not waiting")
+                XboxLog.w(TAG, "sendCommand: no response to command $cmd, not waiting")
                 waitResp = false
             }
             sent
@@ -486,7 +487,7 @@ internal class Mt76Radio(private val usb: UsbLink) {
                 channel = chan
                 pow = chan.power
             }
-            Log.d(TAG, "evaluateChannels: channel=${chan.index}, power=${chan.power}")
+            XboxLog.d(TAG, "evaluateChannels: channel=${chan.index}, power=${chan.power}")
         }
         if (channel == null) channel = channels.last()
     }
@@ -499,7 +500,7 @@ internal class Mt76Radio(private val usb: UsbLink) {
         writeRegister(MT_RX_FILTR_CFG, 0x017f17)
 
         val chan = channel!!
-        Log.d(TAG, "initChannels: channel=${chan.index}")
+        XboxLog.d(TAG, "initChannels: channel=${chan.index}")
 
         chan.scan = true
         switchChannel(chan)
@@ -795,9 +796,29 @@ internal class Mt76Radio(private val usb: UsbLink) {
         setLe16(msg.buf, o + IEEE80211_HDR_3ADDR_LEN + 4, 0x0f00)
         msg.put(8)
 
-        writeBurst(mtWcidAddr(wcid), addr, 0, ETH_ALEN)
-        sendMsCommand(MS_ADD_CLIENT, data)
+        // The chip buffers commands and runs them later, while a WLAN frame goes out at once: the
+        // association reply could reach the controller before the chip knows its address, and the
+        // controller's first frames would be untagged (seen on hardware). Have the chip confirm
+        // both commands first.
+        withConfirmation {
+            writeBurst(mtWcidAddr(wcid), addr, 0, ETH_ALEN)
+            sendMsCommand(MS_ADD_CLIENT, data)
+        }
         sendWlan(msg)
+    }
+
+    /**
+     * Runs [block] with every command waiting until the chip has run it (as during [initRadio]).
+     * If a confirmation doesn't come, sendCommand() logs it and stops waiting.
+     */
+    private fun withConfirmation(block: () -> Unit) {
+        val was = waitResp
+        waitResp = true
+        try {
+            block()
+        } finally {
+            waitResp = was
+        }
     }
 
     /** Sends one of the adapter's client commands (e.g. [CLIENT_ENABLE_ENCRYPTION]) to a client. */
@@ -839,7 +860,8 @@ internal class Mt76Radio(private val usb: UsbLink) {
     }
 
     /** Frees slot [wcid] in the firmware and clears its address, IV, attributes and key. */
-    fun removeClient(wcid: Int) {
+    fun removeClient(wcid: Int) = withConfirmation {
+        // confirmed, so these can't pile up ahead of the next association's commands
         sendMsCommand(MS_REMOVE_CLIENT, bytesOf(wcid - 1, 0x00, 0x00, 0x00))
         writeBurst(mtWcidAddr(wcid), ByteArray(ETH_ALEN))
         writeBurst(mtWcidIv(wcid), ByteArray(8))

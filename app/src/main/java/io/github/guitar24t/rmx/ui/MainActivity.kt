@@ -37,7 +37,12 @@ class MainActivity : ComponentActivity() {
     private val xboxTick = object : Runnable {
         override fun run() {
             val n = XboxPads.connectedCount
-            xboxStatus.text = "Xbox adapter: ${XboxPads.status}" + if (n > 0) " · $n controller${if (n == 1) "" else "s"}" else ""
+            val controllers = if (n == 0) "no controller connected (press its Xbox button)" else "$n controller${if (n == 1) "" else "s"} connected"
+            xboxStatus.text = when {
+                XboxAdapter.isPairing -> "Pairing: hold the controller's pair button until its logo flashes fast"
+                XboxAdapter.isRunning -> "Ready · $controllers"
+                else -> XboxPads.status.replaceFirstChar { it.uppercase() }
+            }
             xboxPair.text = if (XboxAdapter.isPairing) "Stop pairing" else "Pair controller"
             xboxPair.isEnabled = XboxAdapter.isRunning
             xboxStatus.postDelayed(this, 1_000)
@@ -134,23 +139,23 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val pad = dp(48)
-        val root = column(pad)
-        root.addWithMargin(label("RMX · Xbox Remote Play", 30f, bold = true), bottom = dp(4))
-        root.addWithMargin(label("v${BuildConfig.VERSION_NAME} · native stream, hardware decode", 15f, muted = true), bottom = dp(24))
+        // Side and bottom padding keep everything inside the TV-safe area (~5% of the screen).
+        val root = column().apply { setPadding(dp(56), dp(28), dp(56), dp(40)) }
 
-        val actions = row()
-        actions.addWithMargin(tvButton("Refresh consoles") { refresh() }, end = dp(16))
-        actions.addWithMargin(tvButton("Sign in") { login.launch(LoginActivity.intent(this, silent = false)) }, end = dp(16))
-        actions.addWithMargin(tvButton("Diagnostics") { startActivity(Intent(this, DiagnosticsActivity::class.java)) }, end = dp(16))
-        actions.addWithMargin(tvButton("Sign out") {
-            LoginActivity.signOut(this)
-            render("Signed out.", emptyList())
-        })
-        root.addWithMargin(actions, bottom = dp(16))
+        // Header: name and version on one line.
+        val header = row().apply { gravity = android.view.Gravity.BOTTOM }
+        header.addWithMargin(label("RMX", 28f, bold = true), end = dp(14))
+        header.addWithMargin(label("Xbox Remote Play · v${BuildConfig.VERSION_NAME}", 16f, muted = true))
+        root.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        // Consoles first: it's what the screen is for.
+        section(root, "Consoles")
+        status = label("", 16f, muted = true)
+        root.addView(status, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        consoleList = column()
+        root.addView(consoleList, LinearLayout.LayoutParams(-1, -2))
 
         val prefs = StreamPrefs(this)
-        val settings = row()
         lateinit var resButton: android.widget.Button
         lateinit var profileButton: android.widget.Button
         lateinit var displayButton: android.widget.Button
@@ -161,11 +166,20 @@ class MainActivity : ComponentActivity() {
         fun labels() {
             resButton.text = "Quality: ${prefs.resolution.label}"
             profileButton.text = "H.264: ${prefs.profile.label}"
-            displayButton.text = "TV mode: ${prefs.tvMode.label}"
+            displayButton.text = "TV output: " + when (prefs.tvMode) {
+                TvMode.UNCHANGED -> "unchanged"
+                TvMode.NATIVE_60 -> "60 Hz"
+                TvMode.P1080_60 -> "1080p60"
+            }
+            latencyButton.text = "Low latency: " + when {
+                prefs.lowLatencyDecode && prefs.gameMode -> "full"
+                prefs.lowLatencyDecode -> "decode"
+                prefs.gameMode -> "TV only"
+                else -> "off"
+            }
             statsButton.text = "Stats: ${if (prefs.showStats) "on" else "off"}"
             pathButton.text = "Video: ${prefs.videoPath.label}"
-            bufferButton.text = "Buffer: ${if (prefs.videoPath == VideoPath.DIRECT) prefs.bufferMode.label else "n/a (direct only)"}"
-            latencyButton.text = "Latency: ${listOfNotNull("LL decode".takeIf { prefs.lowLatencyDecode }, "TV game mode".takeIf { prefs.gameMode }).ifEmpty { listOf("standard") }.joinToString(" + ")}"
+            bufferButton.text = "Buffer: ${if (prefs.videoPath == VideoPath.DIRECT) prefs.bufferMode.label else "n/a"}"
         }
         resButton = tvButton("") {
             val all = StreamResolution.entries
@@ -200,26 +214,32 @@ class MainActivity : ComponentActivity() {
             prefs.bufferMode = all[(all.indexOf(prefs.bufferMode) + 1) % all.size]; labels()
         }
         labels()
-        for (b in listOf(resButton, profileButton, displayButton, latencyButton, statsButton)) settings.addWithMargin(b, end = dp(16))
-        root.addWithMargin(settings, bottom = dp(16))
-        val videoSettings = row()
-        for (b in listOf(pathButton, bufferButton)) videoSettings.addWithMargin(b, end = dp(16))
-        root.addWithMargin(videoSettings, bottom = dp(16))
+        section(root, "Stream settings")
+        grid(root, listOf(resButton, profileButton, displayButton, latencyButton, pathButton, bufferButton, statsButton))
 
         // Xbox Wireless Adapter (RMX's own driver; controllers work inside RMX).
+        section(root, "Xbox controller adapter")
         val xboxRow = row()
+        xboxPair = tvButton("") { XboxAdapter.setPairing(!XboxAdapter.isPairing) }.compact()
         xboxStatus = label("", 16f, muted = true)
-        xboxPair = tvButton("") { XboxAdapter.setPairing(!XboxAdapter.isPairing) }
         xboxRow.addWithMargin(xboxPair, end = dp(16))
         xboxRow.addWithMargin(xboxStatus)
-        root.addWithMargin(xboxRow, bottom = dp(24))
+        root.addView(xboxRow, LinearLayout.LayoutParams(-1, -2))
 
-        status = label("", 18f, muted = true)
-        root.addWithMargin(status, bottom = dp(16))
-        consoleList = column()
-        root.addView(consoleList)
+        section(root, "Account")
+        grid(root, listOf(
+            tvButton("Refresh consoles") { refresh() },
+            tvButton("Sign in") { login.launch(LoginActivity.intent(this, silent = false)) },
+            tvButton("Sign out") {
+                LoginActivity.signOut(this)
+                render("Signed out.", emptyList())
+            },
+            tvButton("Diagnostics") { startActivity(Intent(this, DiagnosticsActivity::class.java)) },
+        ))
 
-        setContentView(ScrollView(this).apply { addView(root) })
+        setContentView(ScrollView(this).apply {
+            addView(root, android.widget.FrameLayout.LayoutParams(-1, -2))
+        })
         refresh()
     }
 
@@ -301,11 +321,41 @@ class MainActivity : ComponentActivity() {
             val line = row()
             line.addWithMargin(tvButton("${c.deviceName}   ·   ${c.consoleType}   ·   $state") {
                 startActivity(StreamActivity.intent(this, c.serverId, c.deviceName))
-            }, end = dp(16))
+            }, end = dp(12))
             line.addWithMargin(tvButton("Restart") { confirmRestart(c) })
-            consoleList.addWithMargin(line, bottom = dp(12))
+            consoleList.addWithMargin(line, bottom = dp(10))
         }
         ((consoleList.getChildAt(0) as? LinearLayout)?.getChildAt(0))?.requestFocus()
+    }
+
+    /** A small uppercase heading that starts a section. */
+    private fun section(parent: LinearLayout, title: String) {
+        val heading = label(title.uppercase(), 13f, muted = true).apply { letterSpacing = 0.08f }
+        parent.addView(heading, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14); bottomMargin = dp(6) })
+    }
+
+    /** Equal-width buttons, [perRow] to a row, so a section reads as one block. */
+    private fun grid(parent: LinearLayout, buttons: List<android.widget.Button>, perRow: Int = 4) {
+        buttons.chunked(perRow).forEachIndexed { i, chunk ->
+            val r = row()
+            for (j in 0 until perRow) {
+                val b = chunk.getOrNull(j)?.compact()?.apply {
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                }
+                // Empty cells keep the columns aligned; height 0, or a plain View fills the screen.
+                val v: android.view.View = b ?: android.widget.Space(this)
+                r.addView(v, LinearLayout.LayoutParams(0, if (b == null) 0 else -2, 1f).apply { if (j < perRow - 1) marginEnd = dp(10) })
+            }
+            parent.addView(r, LinearLayout.LayoutParams(-1, -2).apply { if (i > 0) topMargin = dp(10) })
+        }
+    }
+
+    private fun android.widget.Button.compact() = apply {
+        textSize = 16f
+        setPadding(dp(18), dp(10), dp(18), dp(10))
+        minHeight = 0
+        minimumHeight = 0
     }
 
     companion object {
