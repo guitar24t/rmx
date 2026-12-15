@@ -32,6 +32,7 @@ object XboxAdapter {
 
     /** How long RMX may be out of sight before its controllers are powered off and the radio stops. */
     private const val IDLE_GRACE_MS = 10_000L
+    private val HANDSHAKE_WORDS = Regex("announce|identify|chunk|registered|probed|removed|initialized|status|already")
 
     private lateinit var app: Context
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "RmxXboxAdapter") }
@@ -46,6 +47,12 @@ object XboxAdapter {
 
     fun init(context: Context) {
         app = context.applicationContext
+        XboxLog.init(app)
+        // GIP layer: handshake steps and problems go to the persistent log, the rest to logcat only.
+        io.github.guitar24t.rmx.xbox.gip.GipLog.sink = { priority, tag, msg ->
+            if (priority >= Log.INFO || HANDSHAKE_WORDS.containsMatchIn(msg)) XboxLog.write(priority, tag, msg)
+            else XboxLog.logcat(priority, tag, msg)
+        }
         val filter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
@@ -159,7 +166,7 @@ object XboxAdapter {
 
     private fun status(text: String) {
         XboxPads.status = text
-        Log.i(TAG, "status: $text")
+        XboxLog.i(TAG, "status: $text")
     }
 
     private val receiver = object : BroadcastReceiver() {

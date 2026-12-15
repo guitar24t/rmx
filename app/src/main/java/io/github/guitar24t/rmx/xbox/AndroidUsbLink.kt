@@ -32,6 +32,7 @@ class AndroidUsbLink private constructor(
     private val outLocks = ConcurrentHashMap<Int, Any>()
     private val readers = CopyOnWriteArrayList<Thread>()
     @Volatile private var closed = false
+    @Volatile private var outFailures = 0L
 
     override fun controlIn(requestType: Int, request: Int, value: Int, index: Int, length: Int, timeoutMs: Int): ByteArray? {
         if (closed) return null
@@ -53,7 +54,13 @@ class AndroidUsbLink private constructor(
             var offset = 0
             while (offset < length) {
                 val n = connection.bulkTransfer(ep, data, offset, length - offset, timeoutMs)
-                if (n < 0) return false
+                if (n < 0) {
+                    val failures = ++outFailures
+                    if (failures == 1L || failures % 50 == 0L) {
+                        XboxLog.w(TAG, "OUT 0x%02x write of %d B failed (%d failed writes so far)".format(endpointAddress, length, failures))
+                    }
+                    return false
+                }
                 offset += n
             }
             return true
@@ -100,8 +107,9 @@ class AndroidUsbLink private constructor(
                 }
                 if (now - windowStart >= STATS_INTERVAL_MS) {
                     if (reads > 0 || quick > 0) {
-                        Log.d(TAG, "IN 0x%02x last %ds: %d reads, %d bytes, %d failed, %d timeouts"
-                            .format(endpointAddress, (now - windowStart) / 1000, reads, bytes, quick, timeouts))
+                        val line = "IN 0x%02x last %ds: %d reads, %d bytes, %d failed, %d timeouts"
+                            .format(endpointAddress, (now - windowStart) / 1000, reads, bytes, quick, timeouts)
+                        if (quick > 0) XboxLog.w(TAG, line) else Log.d(TAG, line)
                     }
                     reads = 0; bytes = 0; quick = 0; timeouts = 0
                     windowStart = now

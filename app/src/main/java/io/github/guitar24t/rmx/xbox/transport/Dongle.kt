@@ -14,6 +14,7 @@
 package io.github.guitar24t.rmx.xbox.transport
 
 import android.util.Log
+import io.github.guitar24t.rmx.xbox.XboxLog
 import io.github.guitar24t.rmx.xbox.GipHost
 import io.github.guitar24t.rmx.xbox.GipTransport
 import io.github.guitar24t.rmx.xbox.UsbLink
@@ -212,14 +213,14 @@ class Dongle(
         // If the adapter was unplugged, the clients can't be told to power off, and waiting for
         // them to disconnect would only take PWR_OFF_TIMEOUT_MS.
         if (state == State.READY && !usbFailed.get()) {
-            if (!powerOffClients()) Log.d(TAG, "stop: power off failed")
+            if (!powerOffClients()) XboxLog.d(TAG, "stop: power off failed")
             // Radio off while RMX isn't using the adapter: no beacon for controllers to find, LED
             // off. Needs the command endpoint, so before input stops.
             try {
                 radio.setLedMode(LED_OFF)
                 radio.suspendRadio()
             } catch (e: Exception) {
-                Log.w(TAG, "stop: suspending the radio failed: ${e.message}")
+                XboxLog.w(TAG, "stop: suspending the radio failed: ${e.message}")
             }
         }
 
@@ -377,15 +378,12 @@ class Dongle(
             state = State.READY
         }
 
-        // initRadio() ends with pairing off. Already-paired controllers can reconnect like that,
-        // but pairing is turned on anyway so that controllers present at start-up are picked up
-        // without a button press. The channel scan cycles through all 12 channels at 2 s each,
-        // so the 60 s timeout covers at least two full cycles.
-        try {
-            togglePairing(true)
-        } catch (e: IOException) {
-            Log.e(TAG, "loadAndInit: enable pairing failed: ${e.message}")
-        }
+        // initRadio() ends with pairing off, and it stays off: already-paired controllers reconnect
+        // like that (their association requests are addressed to the adapter). The kernel driver
+        // turns pairing on here so new controllers are picked up at boot, but RMX restarts the
+        // adapter every time it comes on screen, and a pairing window each time (wider RX filter,
+        // channel scan whenever no controller is connected) made reconnecting controllers drop
+        // and chase the channel. Pairing is RMX's Pair button or the adapter's button.
         status("Adapter ready")
     }
 
@@ -410,7 +408,7 @@ class Dongle(
             }
             radio.setLedMode(led)
 
-            Log.d(TAG, "togglePairing: enabled=$enable")
+            XboxLog.d(TAG, "togglePairing: enabled=$enable")
             pairingOn = enable
 
             if (enable) {
@@ -449,7 +447,7 @@ class Dongle(
                 try {
                     radio.switchChannel(chan)
                     radio.channel = chan
-                    Log.d(TAG, "pairingScan: channel switch $prev -> ${chan.index}")
+                    XboxLog.d(TAG, "pairingScan: channel switch $prev -> ${chan.index}")
                 } catch (e: IOException) {
                     Log.d(TAG, "pairingScan: switch failed: ${e.message}")
                 }
@@ -576,7 +574,7 @@ class Dongle(
             }
             val client = victim ?: continue
 
-            Log.w(TAG, "handshakeCheck: wcid=${client.wcid} never started the handshake, dropping it")
+            XboxLog.w(TAG, "handshakeCheck: wcid=${client.wcid} never started the handshake, dropping it")
             freeClient(client)
             markReaped(i)
         }
@@ -600,7 +598,7 @@ class Dongle(
             client
         }
 
-        Log.w(TAG, "dropAbandonedClient: wcid=${client.wcid} associated again before starting the handshake, dropping it")
+        XboxLog.w(TAG, "dropAbandonedClient: wcid=${client.wcid} associated again before starting the handshake, dropping it")
         freeClient(client)
         markReaped(i)
         return true
@@ -643,11 +641,11 @@ class Dongle(
             try {
                 radio.setLedMode(LED_ON)
             } catch (e: IOException) {
-                Log.e(TAG, "addClient: failed to turn on LED: ${e.message}")
+                XboxLog.w(TAG, "addClient: failed to turn on LED: ${e.message}")
             }
         }
 
-        Log.d(TAG, "addClient: wcid=${client.wcid}, address=${macToString(addr)}")
+        XboxLog.d(TAG, "addClient: wcid=${client.wcid}, address=${macToString(addr)}")
         status("Controller joined (slot ${client.slot}, ${macToString(addr)})")
 
         // Don't move a check that is already pending: it belongs to an older client with an
@@ -664,13 +662,13 @@ class Dongle(
             clients[wcid - 1] = null
             client
         }
-        Log.d(TAG, "removeClient: wcid=$wcid, address=${macToString(client.address)}")
+        XboxLog.d(TAG, "removeClient: wcid=$wcid, address=${macToString(client.address)}")
         freeClient(client)?.let { throw it }
     }
 
     @Throws(IOException::class)
     private fun pairClient(addr: ByteArray) {
-        Log.d(TAG, "pairClient: address=${macToString(addr)}")
+        XboxLog.d(TAG, "pairClient: address=${macToString(addr)}")
         radio.pairClient(addr)
         togglePairing(false)
     }
@@ -827,7 +825,7 @@ class Dongle(
 
     private fun usbReadFailed(t: Throwable) {
         if (!usbFailed.compareAndSet(false, true)) return
-        Log.w(TAG, "USB read stopped: ${t.message}")
+        XboxLog.w(TAG, "USB read stopped: ${t.message}")
         status("Adapter disconnected: ${t.message}")
         try {
             onUsbError?.invoke(t)
@@ -840,7 +838,7 @@ class Dongle(
         if (len == 0) return 0
         // a copy: the reader reuses its buffer, and QoS payloads are handed to the event thread
         val err = processMessage(PacketBuffer.wrap(data.copyOf(len)))
-        if (err != 0) Log.e(TAG, "processBuffer: process failed: $err, packet:\n${hexDump(data, len)}")
+        if (err != 0) XboxLog.w(TAG, "processBuffer: process failed: $err, packet:\n${hexDump(data, len)}")
         return err
     }
 
@@ -1002,7 +1000,7 @@ class Dongle(
         if (msg.len < 1) return -EINVAL
         val wcid = msg[0]
         if (wcid == 0 || wcid > MAX_CLIENTS) return 0
-        Log.d(TAG, "handleLoss: wcid=$wcid")
+        XboxLog.d(TAG, "handleLoss: wcid=$wcid")
         return handleDisassociation(wcid, null)
     }
 
